@@ -102,7 +102,7 @@ network undo, and coming back after a reboot.
 
 **Not proven yet**
 - SMART readings and the bay light on physical disks
-- Alerts to the real Discord and ntfy services, only to a stand-in
+- Alerts to a real ntfy server, only to a stand-in (Discord is confirmed)
 - "Previous Versions" on a real Windows machine, only with a Linux client
 - Long-term use
 
