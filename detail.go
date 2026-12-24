@@ -281,9 +281,15 @@ func (a *App) shareDetail(r Area, s *Share) {
 	if len(s.clients) == 0 {
 		r.text(0, y, "nobody", t.dim)
 	}
+	named := false
 	for _, c := range s.clients {
-		x := r.text(0, y, pad(c.host, 16), t.fg)
-		x = r.text(x, y, " "+pad(c.ip, 16), t.dim)
+		named = named || c.addr() != ""
+	}
+	for _, c := range s.clients {
+		x := r.text(0, y, pad(c.host, 16)+" ", t.fg)
+		if named {
+			x = r.text(x, y, pad(c.addr(), 16), t.dim)
+		}
 		x = r.text(x, y, pad(c.proto, 7), t.r2)
 		r.text(x, y, c.doing, t.fg)
 		y++

@@ -50,6 +50,36 @@ func fake() *NAS {
 	return n
 }
 
+// Samba often knows only the address of a machine. It is shown once then.
+func TestNamelessClient(t *testing.T) {
+	n := fake()
+	m := n.share("media")
+	draw := func(cs ...Client) string {
+		m.clients = cs
+		a := newApp(n)
+		a.w, a.h = 130, 44
+		a.focus, a.full = pShares, true
+		for i, s := range n.shares {
+			if s == m {
+				a.cur[pShares] = i
+			}
+		}
+		c := a.render()
+		var b strings.Builder
+		for _, x := range c.cells {
+			b.WriteRune(x.r)
+		}
+		return b.String()
+	}
+	bare := Client{"10.0.0.9", "10.0.0.9", "SMB", "as nic", true}
+	if s := draw(bare); strings.Count(s, "10.0.0.9") != 1 {
+		t.Fatalf("shown %d times", strings.Count(s, "10.0.0.9"))
+	}
+	if s := draw(bare, Client{"desk", "10.0.0.8", "NFS", "x", false}); strings.Count(s, "10.0.0.9") != 1 || !strings.Contains(s, "10.0.0.8") {
+		t.Fatal("mixed list is wrong")
+	}
+}
+
 // Hammers the app with random keys, clicks and sizes, looking for panics.
 // Nothing it decides to do is carried out.
 func TestMonkey(t *testing.T) {

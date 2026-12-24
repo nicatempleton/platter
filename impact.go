@@ -94,7 +94,7 @@ func (a *App) depends(shares []*Share) (o [][]seg) {
 			if c.busy {
 				col = t.warn
 			}
-			o = append(o, []seg{{bar + "  ", t.line, false}, {pad(c.host, 16), t.fg, true}, {pad(c.ip, 15), t.dim, false}, {pad(c.proto, 7), t.r2, false}, {c.doing, col, false}})
+			o = append(o, []seg{{bar + "  ", t.line, false}, {pad(c.host, 16), t.fg, true}, {pad(c.addr(), 15), t.dim, false}, {pad(c.proto, 7), t.r2, false}, {c.doing, col, false}})
 		}
 	}
 	return

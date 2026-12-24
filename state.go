@@ -208,6 +208,14 @@ type Client struct {
 	busy                   bool
 }
 
+// addr is empty when the address already stands in for a missing name.
+func (c Client) addr() string {
+	if c.host == c.ip {
+		return ""
+	}
+	return c.ip
+}
+
 type Share struct {
 	name, path, pool string
 	block            bool
