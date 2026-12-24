@@ -1,0 +1,476 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// `platter check` runs from a timer every ten minutes, so disks are watched
+// and alerts go out whether or not anybody has the app open.
+
+const (
+	healthPath = varDir + "/health.json"
+	alertsPath = varDir + "/alerts.json"
+)
+
+type Sample struct {
+	At      time.Time `json:"at"`
+	Temp    float64   `json:"temp,omitempty"`
+	Lat     float64   `json:"ms,omitempty"`
+	Realloc int       `json:"realloc,omitempty"`
+}
+
+// Health is what is remembered about one disk between checks.
+type Health struct {
+	Dev, Model, ID, Bay string
+	Bytes               float64
+	Smart               bool // the disk reports its health at all
+	Failing             bool // SMART itself says so
+	Temp, Lat           float64
+	Realloc, Pending    int
+	Uncorr, Hours       int
+	LastTest            string
+	TestBad             bool
+	TestPct             float64 // below zero when idle
+	Days                []Sample
+	IOs, Ms             float64 // counters at the last check
+	Slow                int     // checks in a row it lagged its siblings
+	Short, Long         time.Time
+}
+
+// reallocWeek is how many sectors were swapped out in the last seven days.
+func (h *Health) reallocWeek() int {
+	for _, s := range h.Days {
+		if time.Since(s.At) < 7*24*time.Hour {
+			return max(0, h.Realloc-s.Realloc)
+		}
+	}
+	return 0
+}
+
+func (h *Health) trouble() bool {
+	return h.Failing || h.TestBad || h.Pending > 0 || h.Uncorr > 0 || h.reallocWeek() > 0 || h.Slow >= 3
+}
+
+type HealthFile struct {
+	At    time.Time
+	Boot  string
+	Disks map[string]*Health
+	Scans map[string]string // last finished scrub or resilver per pool
+	Open  map[string]string // problems already reported, so each is sent once
+}
+
+func loadHealth() *HealthFile {
+	h := &HealthFile{}
+	loadJSON(healthPath, h)
+	if h.Disks == nil {
+		h.Disks = map[string]*Health{}
+	}
+	if h.Scans == nil {
+		h.Scans = map[string]string{}
+	}
+	if h.Open == nil {
+		h.Open = map[string]string{}
+	}
+	return h
+}
+
+type smartOut struct {
+	Smart *struct{ Passed bool }    `json:"smart_status"`
+	Temp  struct{ Current float64 } `json:"temperature"`
+	Power struct{ Hours int }       `json:"power_on_time"`
+	Attrs struct {
+		Table []struct {
+			ID  int
+			Raw struct{ Value float64 }
+		}
+	} `json:"ata_smart_attributes"`
+	Data struct {
+		Test struct {
+			Status struct {
+				Value  int
+				String string
+				Left   *float64 `json:"remaining_percent"`
+			}
+		} `json:"self_test"`
+	} `json:"ata_smart_data"`
+	Log struct {
+		Std struct {
+			Table []struct {
+				Type   struct{ String string }
+				Status struct {
+					String string
+					Passed bool
+				}
+				Hours int `json:"lifetime_hours"`
+			}
+		} `json:"standard"`
+	} `json:"ata_smart_self_test_log"`
+	NVMe *struct {
+		Warn  int     `json:"critical_warning"`
+		Media float64 `json:"media_errors"`
+	} `json:"nvme_smart_health_information_log"`
+	Grown int `json:"scsi_grown_defect_list"`
+}
+
+func (h *Health) readSmart(out []byte) {
+	var v smartOut
+	if json.Unmarshal(out, &v) != nil || v.Smart == nil {
+		h.Smart = false
+		return
+	}
+	h.Smart, h.Failing = true, !v.Smart.Passed
+	h.Temp, h.Hours = v.Temp.Current, v.Power.Hours
+	h.Realloc, h.Pending, h.Uncorr = v.Grown, 0, 0
+	for _, a := range v.Attrs.Table {
+		switch a.ID {
+		case 5:
+			h.Realloc = int(a.Raw.Value)
+		case 197:
+			h.Pending = int(a.Raw.Value)
+		case 198:
+			h.Uncorr = int(a.Raw.Value)
+		}
+	}
+	if v.NVMe != nil {
+		h.Uncorr = int(v.NVMe.Media)
+		h.Failing = h.Failing || v.NVMe.Warn != 0
+	}
+	h.TestPct = -1
+	if l := v.Data.Test.Status.Left; l != nil && v.Data.Test.Status.Value>>4 == 15 {
+		h.TestPct = clamp(1-*l/100, 0, 1)
+	}
+	h.LastTest, h.TestBad = "none yet", false
+	if t := v.Log.Std.Table; len(t) > 0 {
+		h.LastTest = strings.ToLower(t[0].Type.String + ": " + t[0].Status.String)
+		if d := (h.Hours - t[0].Hours) / 24; d > 0 {
+			h.LastTest += ", " + count(d, "day", "days") + " of use ago"
+		}
+		h.TestBad = !t[0].Status.Passed && strings.Contains(strings.ToLower(t[0].Status.String), "failure")
+	}
+}
+
+func diskCounters() map[string][2]float64 {
+	o := map[string][2]float64{}
+	for _, ln := range strings.Split(readStr("/proc/diskstats"), "\n") {
+		if x := strings.Fields(ln); len(x) >= 11 {
+			o[x[2]] = [2]float64{atof(x[3]) + atof(x[7]), atof(x[6]) + atof(x[10])}
+		}
+	}
+	return o
+}
+
+// check looks at every disk and pool, remembers what it saw and raises alerts
+// for anything new.
+func check() error {
+	unlock, err := lock("check")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	hf := loadHealth()
+	n := collect()
+	boot := readStr("/proc/sys/kernel/random/boot_id")
+	io := diskCounters()
+	for _, d := range n.disks {
+		if d.missing {
+			continue
+		}
+		h := hf.Disks[d.key()]
+		if h == nil {
+			h = &Health{TestPct: -1}
+			hf.Disks[d.key()] = h
+		}
+		h.Dev, h.Model, h.ID, h.Bay, h.Bytes = d.dev, d.model, d.id, d.bay, d.bytes
+		// Exit codes describe the disk, not the command, so only the output counts.
+		out, _ := smartctl("-j", "-a", "-n", "standby", d.path)
+		if !bytes.Contains(out, []byte("STANDBY")) {
+			h.readSmart(out)
+		}
+		c := io[d.dev]
+		if hf.Boot == boot && c[0]-h.IOs >= 50 && c[1] >= h.Ms {
+			h.Lat = (c[1] - h.Ms) / (c[0] - h.IOs)
+		}
+		h.IOs, h.Ms = c[0], c[1]
+		if len(h.Days) == 0 || time.Since(h.Days[len(h.Days)-1].At) > 11*time.Hour+55*time.Minute {
+			h.Days = append(h.Days, Sample{time.Now(), h.Temp, h.Lat, h.Realloc})
+			if len(h.Days) > 60 {
+				h.Days = h.Days[len(h.Days)-60:]
+			}
+		}
+		d.h = h
+	}
+	for _, d := range n.disks {
+		if d.h == nil {
+			continue
+		}
+		if s, ok := n.siblingLat(d); ok && d.h.Lat > 3*s && d.h.Lat > 10 {
+			d.h.Slow++
+		} else {
+			d.h.Slow = 0
+		}
+	}
+	hf.Boot, hf.At = boot, time.Now()
+	scheduledTests(n, time.Now())
+
+	found := problems(n)
+	var fresh []*Alert
+	for k, a := range found {
+		if _, known := hf.Open[k]; !known {
+			fresh = append(fresh, a)
+		}
+	}
+	for k, text := range hf.Open {
+		if found[k] == nil && strings.HasPrefix(k, "pool-state:") {
+			fresh = append(fresh, &Alert{Sev: "info", Text: "Fixed: " + text, Detail: "It is back to normal."})
+		}
+	}
+	hf.Open = map[string]string{}
+	for k, a := range found {
+		hf.Open[k] = a.Text
+	}
+	for _, p := range n.pools {
+		if p.scan != "" && hf.Scans[p.name] != p.scan {
+			if _, had := hf.Scans[p.name]; had || time.Since(p.lastScrub) < time.Hour || p.scanKind == "resilver" {
+				fresh = append(fresh, scanAlert(p))
+			}
+		}
+		hf.Scans[p.name] = p.scan
+	}
+	if err := saveJSON(healthPath, hf, 0600); err != nil {
+		return err
+	}
+	return raise(n, fresh)
+}
+
+func smartctl(argv ...string) ([]byte, error) { return read(append([]string{"smartctl"}, argv...)...) }
+
+func scanAlert(p *Pool) *Alert {
+	a := &Alert{Sev: "info", Text: p.name + ": " + p.scanKind + " finished, nothing to repair", Detail: "No errors."}
+	if p.scanKind == "resilver" {
+		a.Text, a.Detail = p.name+": rebuild finished", "The pool has all its copies again. Check the pools screen for the state of each disk."
+	}
+	if p.scrubErrs > 0 {
+		a.Sev, a.Text = "bad", fmt.Sprintf("%s: %s found %s it could not repair", p.name, p.scanKind, count(p.scrubErrs, "error", "errors"))
+		a.Detail = "Some files may be damaged. zpool status -v " + p.name + " lists them. Restore those from a snapshot or a backup."
+	}
+	return a
+}
+
+// problems lists what is wrong right now. The key stays the same for as long
+// as the problem lasts and changes when it gets worse.
+func problems(n *NAS) map[string]*Alert {
+	o := map[string]*Alert{}
+	for _, p := range n.pools {
+		switch {
+		case p.state != "ONLINE":
+			var who []string
+			for _, d := range p.members() {
+				if d.failed() {
+					who = append(who, d.dev+" ("+d.serial+")")
+				}
+			}
+			det := "Open the pool to see which disk is behind it."
+			dev := ""
+			if len(who) > 0 {
+				det = "Not working: " + strings.Join(who, ", ") + ". "
+				if s := p.spare(); s > 0 {
+					det += "Your files are fine and the pool can lose " + count(s, "more disk", "more disks") + ". "
+				} else if p.state == "DEGRADED" {
+					det += "Your files are fine, but there is no protection left. "
+				}
+				det += "Open the disk and press r to replace it."
+				dev = strings.SplitN(who[0], " (", 2)[0]
+			}
+			o["pool-state:"+p.name+":"+p.state] = &Alert{Sev: "bad", Text: p.name + " is " + strings.ToLower(p.state), Detail: det, Disk: dev}
+		case p.errors > 0:
+			o["pool-errors:"+p.name] = &Alert{Sev: "bad", Text: p.name + " has damaged data", Detail: "ZFS found errors it could not repair. zpool status -v " + p.name + " lists the files."}
+		}
+		switch f := p.full(); {
+		case f >= .9:
+			o["pool-full:"+p.name+":90"] = &Alert{Sev: "bad", Text: p.name + " is over 90% full", Detail: "ZFS slows down badly as it fills. Free some space or add disks."}
+		case f >= .8:
+			o["pool-full:"+p.name+":80"] = &Alert{Sev: "warn", Text: p.name + " is over 80% full", Detail: size(p.free()) + " left."}
+		}
+	}
+	for _, p := range n.lost {
+		o["pool-lost:"+p] = &Alert{Sev: "bad", Text: p + " did not come up", Detail: "Its disks may be missing or slow to appear. Open pools and press i to look for it."}
+	}
+	for _, d := range n.disks {
+		add := func(key, sev, text, detail string) {
+			o["disk-"+key+":"+d.key()] = &Alert{Sev: sev, Text: d.dev + ": " + text, Detail: detail + " Serial " + d.serial + ".", Disk: d.dev}
+		}
+		if e := d.zr + d.zw + d.zc; e > 0 && !d.failed() {
+			add("zfs", "warn", count(e, "ZFS error", "ZFS errors"), fmt.Sprintf("Read %d, write %d, checksum %d. ZFS repaired what it could from the other copies. A loose cable is as likely as a bad disk.", d.zr, d.zw, d.zc))
+		}
+		h := d.h
+		if h == nil || d.missing {
+			continue
+		}
+		if h.Failing {
+			add("failing", "bad", "says it is failing", "The disk's own health check has failed. Replace it soon.")
+		}
+		if w := h.reallocWeek(); w > 0 {
+			add(fmt.Sprintf("realloc%d", h.Realloc), "warn", count(w, "new reallocated sector", "new reallocated sectors")+" this week",
+				fmt.Sprintf("%d in total. A count that keeps rising means the disk is wearing out.", h.Realloc))
+		}
+		if h.Pending+h.Uncorr > 0 {
+			add("pending", "warn", "has sectors it cannot read", fmt.Sprintf("Pending %d, uncorrectable %d.", h.Pending, h.Uncorr))
+		}
+		if h.TestBad {
+			add("test", "bad", "failed its self test", h.LastTest+".")
+		}
+		if h.Slow >= 3 {
+			s, _ := n.siblingLat(d)
+			add("slow", "warn", "much slower than its siblings", fmt.Sprintf("It answers in %.0f ms while the others take %.0f ms.", h.Lat, s))
+		}
+		if hot := map[bool]float64{true: 70, false: 52}[d.ssd]; h.Temp >= hot {
+			add("hot", "warn", fmt.Sprintf("is running at %.0f°C", h.Temp), "Check the fans and the airflow.")
+		}
+	}
+	return o
+}
+
+// scheduledTests starts a short self test each week and a long one each month,
+// in the small hours and never during a scrub.
+func scheduledTests(n *NAS, now time.Time) {
+	if now.Hour() < 2 || now.Hour() > 4 {
+		return
+	}
+	for _, d := range n.disks {
+		if !d.smart() || d.missing || d.h.TestPct >= 0 {
+			continue
+		}
+		if p := n.pool(d.pool); p != nil && p.job != nil {
+			continue
+		}
+		kind := ""
+		switch {
+		case now.Sub(d.h.Long) > 30*24*time.Hour && !d.h.Short.IsZero():
+			kind, d.h.Long = "long", now
+		case now.Sub(d.h.Short) > 7*24*time.Hour-6*time.Hour:
+			kind = "short"
+		default:
+			continue
+		}
+		d.h.Short = now
+		_, err := smartctl("-t", kind, d.path)
+		logLine("test  smartctl -t %s %s  (%v)", kind, d.path, err)
+	}
+}
+
+// ---- Alerts ----
+
+type Alert struct {
+	At     time.Time
+	Sev    string // bad, warn, info
+	Text   string
+	Detail string
+	Disk   string `json:",omitempty"`
+	Acked  bool
+	Todo   []string `json:",omitempty"` // services it still has to reach
+}
+
+func loadAlerts() []*Alert {
+	var a []*Alert
+	loadJSON(alertsPath, &a)
+	return a
+}
+
+func editAlerts(f func([]*Alert) []*Alert) error {
+	unlock, err := lock("alerts")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	a := f(loadAlerts())
+	if len(a) > 200 {
+		a = a[:200]
+	}
+	return saveJSON(alertsPath, a, 0600)
+}
+
+// raise stores new alerts and sends them, along with any that could not be
+// delivered last time.
+func raise(n *NAS, fresh []*Alert) error {
+	d := n.cfg.Deliver
+	return editAlerts(func(all []*Alert) []*Alert {
+		for _, a := range fresh {
+			a.At = time.Now()
+			a.Acked = a.Sev == "info"
+			if d.Discord && (d.DiscordAll || a.Sev != "info") {
+				a.Todo = append(a.Todo, "discord")
+			}
+			if d.Ntfy && (d.NtfyAll || a.Sev != "info") {
+				a.Todo = append(a.Todo, "ntfy")
+			}
+			logLine("alert %s: %s", a.Sev, a.Text)
+			all = append([]*Alert{a}, all...)
+		}
+		for _, a := range all {
+			var left []string
+			for _, to := range a.Todo {
+				if time.Since(a.At) > 48*time.Hour {
+					continue
+				}
+				if err := send(to, d, n.host, a); err != nil {
+					logLine("could not send to %s: %s", to, err)
+					left = append(left, to)
+				}
+			}
+			a.Todo = left
+		}
+		return all
+	})
+}
+
+var web = &http.Client{Timeout: 10 * time.Second}
+
+func send(to string, d Delivery, host string, a *Alert) error {
+	var req *http.Request
+	var err error
+	switch to {
+	case "discord":
+		if !d.Discord {
+			return nil
+		}
+		b, _ := json.Marshal(map[string]any{"username": appName, "allowed_mentions": map[string]any{"parse": []string{}},
+			"content": fmt.Sprintf("**%s: %s**\n%s", host, a.Text, a.Detail)})
+		if req, err = http.NewRequest("POST", d.Webhook, bytes.NewReader(b)); err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	case "ntfy":
+		if !d.Ntfy {
+			return nil
+		}
+		b, _ := json.Marshal(map[string]any{"topic": d.Topic, "title": host + ": " + a.Text, "message": a.Detail,
+			"priority": map[string]int{"bad": 5, "warn": 4, "info": 3}[a.Sev]})
+		req, err = http.NewRequest("POST", strings.TrimRight(d.URL, "/"), bytes.NewReader(b))
+	default:
+		return nil
+	}
+	if err != nil {
+		return errors.New("that address is not valid")
+	}
+	r, err := web.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err // the full error would put the secret webhook in the log
+		}
+		return err
+	}
+	r.Body.Close()
+	if r.StatusCode >= 300 {
+		return fmt.Errorf("it answered %s", r.Status)
+	}
+	return nil
+}
+
+func (a *Alert) key() string { return a.At.String() + a.Text }

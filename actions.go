@@ -1,0 +1,1255 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/user"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var (
+	goodName  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+	goodIQN   = regexp.MustCompile(`^(iqn\.\d{4}-\d{2}\.[a-z0-9.-]+(:[a-z0-9.:_-]+)?|eui\.[0-9a-f]{16})$`)
+	goodNFS   = regexp.MustCompile(`^(\*|[A-Za-z0-9][A-Za-z0-9.-]*(/\d{1,2})?|[0-9a-fA-F:]+(/\d{1,3})?)$`)
+	safePath  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]*$`)
+	plainText = regexp.MustCompile(`^[\x20-\x7e]+$`)
+)
+
+const nameHelp = "Give it a short name: lowercase letters, digits and dashes"
+
+func (a *App) fullKey(k string) {
+	n, id := a.n, a.focus
+	if a.inner >= 0 {
+		a.snapKey(k)
+		return
+	}
+	switch k {
+	case "esc":
+		a.full = false
+		return
+	case "down", "j":
+		a.cur[id]++ // drawFull keeps this in range
+	case "up", "k":
+		a.cur[id] = max(0, a.cur[id]-1)
+	}
+	// A key can arrive before the next redraw, so clamp here too.
+	count := [6]int{len(n.pools), 1, len(n.disks), len(n.shares), len(n.shares), len(n.alerts)}[id]
+	a.cur[id] = max(0, min(a.cur[id], count-1))
+	cur := a.cur[id]
+	if a.busy != "" && len(k) == 1 && !strings.Contains("jkhw", k) {
+		a.say("Still working on the last change")
+		return
+	}
+	switch id {
+	case pPool:
+		switch k {
+		case "n":
+			a.newPool()
+		case "i":
+			a.importPool()
+		}
+		if count == 0 {
+			return
+		}
+		p := n.pools[cur]
+		switch k {
+		case "s":
+			a.scrub(p)
+		case "a":
+			a.growPool(p)
+		case "x":
+			a.destroyPool(p)
+		}
+	case pDisks:
+		if count == 0 {
+			return
+		}
+		d := n.disks[cur]
+		switch k {
+		case "t":
+			a.testDisk(d)
+		case "l":
+			a.light(d)
+		case "r":
+			a.replace(d)
+		case "x":
+			a.erase(d)
+		case "h":
+			a.hist = (a.hist + 1) % 3
+		}
+	case pShares:
+		switch k {
+		case "n":
+			a.newShare()
+		case "p":
+			a.peopleMenu()
+		}
+		if count == 0 {
+			return
+		}
+		switch k {
+		case "e", "enter":
+			a.editShare(n.shares[cur])
+		case "d":
+			a.deleteShare(n.shares[cur])
+		}
+	case pSnaps:
+		if count == 0 {
+			return
+		}
+		s := n.shares[cur]
+		switch k {
+		case "enter":
+			if len(n.snaps[s.path]) > 0 {
+				a.inner = 0
+			}
+		case "n":
+			a.snapNow(s)
+		case "e":
+			a.schedule(s)
+		}
+	case pAlerts:
+		if k == "s" {
+			a.push(a.deliveryForm())
+		}
+		if count == 0 {
+			return
+		}
+		al := n.alerts[cur]
+		switch k {
+		case "a":
+			key := al.key()
+			a.run([]Step{do("acknowledge the alert", func() error {
+				return editAlerts(func(l []*Alert) []*Alert {
+					for _, x := range l {
+						if x.key() == key {
+							x.Acked = true
+						}
+					}
+					return l
+				})
+			})}, "Acknowledged", nil)
+		case "enter":
+			for i, d := range n.disks {
+				if d.dev == al.Disk {
+					a.focus, a.cur[pDisks] = pDisks, i
+				}
+			}
+		}
+	}
+}
+
+// ---- Snapshots ----
+
+func (a *App) snapNow(s *Share) {
+	if s.missing {
+		a.say("%s is not here", s.name)
+		return
+	}
+	a.run([]Step{do("zfs snapshot "+s.path+"@manual-...", func() error {
+		_, err := read("zfs", "snapshot", s.path+"@"+snapName("manual", nowFn()))
+		return err
+	})}, "Snapshot of "+s.name+" taken", nil)
+}
+
+func (a *App) snapKey(k string) {
+	n := a.n
+	if a.cur[pSnaps] >= len(n.shares) || len(n.snaps[n.shares[a.cur[pSnaps]].path]) == 0 {
+		a.inner = -1
+		return
+	}
+	s := n.shares[a.cur[pSnaps]]
+	l := n.snaps[s.path]
+	a.inner = min(a.inner, len(l)-1)
+	x := l[a.inner]
+	full := s.path + "@" + x.name
+	switch k {
+	case "esc":
+		a.inner = -1
+	case "down", "j":
+		a.inner = min(a.inner+1, len(l)-1)
+	case "up", "k":
+		a.inner = max(a.inner-1, 0)
+	case "d":
+		plan := []Step{cmd("zfs", "destroy", full)}
+		a.push(&Confirm{title: "Delete this snapshot?", text: []string{"From " + x.at.Format("Mon 02 Jan 15:04") + ". The live files in " + s.name + " are not touched."},
+			cmds: show(plan), yes: func() { a.run(plan, "Snapshot deleted", nil) }})
+	case "r", "enter":
+		a.restore(s, x, a.inner, full)
+	}
+}
+
+func (a *App) restore(s *Share, x Snap, newer int, full string) {
+	n := a.n
+	when := x.at.Format("Mon 02 Jan 15:04")
+	a.push(&Form{title: "Restore " + s.name + " from " + when, button: "continue",
+		fields: []*Field{{label: "How", kind: kList, opts: []string{"Open it beside the current files", "Roll the whole share back to this point"}}},
+		note: func(f *Form) string {
+			if f.get("How").sel == 0 {
+				return "Safe, and the way to get one file back. The old version appears as its own share with the same access, and you copy what you need."
+			}
+			return "Everything written since then is lost, and so are the newer snapshots."
+		},
+		submit: func(f *Form) string {
+			if f.get("How").sel == 0 {
+				nn := strings.ToLower(s.name + "-" + x.at.Format("Jan02-1504"))
+				if len(nn) > 40 {
+					nn = nn[len(nn)-40:]
+				}
+				path := s.pool + "/" + nn
+				if n.byPath(path) != nil || n.share(nn) != nil {
+					return "That one is already open as " + nn
+				}
+				plan := []Step{cmd("zfs", "clone", full, path)}
+				c := n.cfg.clone()
+				if s.cfg != nil {
+					o := s.c()
+					o.Name, o.Hourly, o.Daily, o.Weekly, o.Monthly = nn, 0, 0, 0, 0
+					o.Access = map[string]int{}
+					for k, v := range s.cfg.Access {
+						o.Access[k] = v
+					}
+					if o.Target != "" {
+						o.Target = iqn(n.host, nn)
+					}
+					c.Shares[path] = &o
+					plan = append(plan, publish(c)...)
+					if o.Target != "" {
+						plan = append(plan, targetUp(path, &o)...)
+					}
+				}
+				a.pop()
+				a.push(&Confirm{title: "Open it as " + nn + "?", text: []string{"Delete that share when you are done with it. The snapshot stays for as long as it is open."},
+					cmds: show(plan), yes: func() { a.run(plan, "Opened as "+nn, nil) }})
+				return ""
+			}
+			for _, o := range n.shares {
+				for _, sn := range n.snaps[s.path][:newer] {
+					if o.origin == s.path+"@"+sn.name {
+						return "Delete " + o.name + " first, it was opened from a newer snapshot"
+					}
+				}
+			}
+			c := s.c()
+			var plan []Step
+			if c.SMB {
+				plan = append(plan, try("smbcontrol", "smbd", "close-share", c.Name))
+			}
+			if s.live {
+				plan = append(plan, targetDown(s.cfg)...)
+			}
+			plan = append(plan, cmd("zfs", "rollback", "-r", full))
+			if s.live {
+				plan = append(plan, targetUp(s.path, s.cfg)...)
+			}
+			a.pop()
+			a.ifUsed(s, "What will rolling back "+s.name+" break?", "Files change underneath everyone below, so they are disconnected first.", func() {
+				a.push(&Confirm{title: "Roll back " + s.name + "?", danger: true, need: s.name,
+					text: []string{fmt.Sprintf("Loses every change since %s and removes %s.", when, count(newer, "newer snapshot", "newer snapshots"))},
+					cmds: show(plan), yes: func() { a.run(plan, s.name+" is back to "+when, nil) }})
+			})
+			return ""
+		}})
+}
+
+func (a *App) schedule(s *Share) {
+	if s.missing {
+		a.say("%s is not here", s.name)
+		return
+	}
+	o := s.c()
+	f := &Form{title: "Snapshots of " + s.name, note: func(*Form) string {
+		return "How many of each to keep. 0 turns that one off and leaves the ones it already took."
+	}}
+	names := []string{"Hourly", "Daily", "Weekly", "Monthly"}
+	for i, v := range []int{o.Hourly, o.Daily, o.Weekly, o.Monthly} {
+		f.fields = append(f.fields, &Field{label: names[i], kind: kText, text: strconv.Itoa(v)})
+	}
+	f.submit = func(f *Form) string {
+		var v [4]int
+		for i := range names {
+			x, err := strconv.Atoi(f.fields[i].text)
+			if err != nil || x < 0 || x > 999 {
+				return names[i] + " should be a number from 0 to 999"
+			}
+			v[i] = x
+		}
+		o.Hourly, o.Daily, o.Weekly, o.Monthly = v[0], v[1], v[2], v[3]
+		c := a.n.cfg.clone()
+		c.Shares[s.path] = &o
+		a.pop()
+		a.run([]Step{c.save()}, "Schedule saved for "+s.name, nil)
+		return ""
+	}
+	a.push(f)
+}
+
+// ---- Pools ----
+
+func (a *App) scrub(p *Pool) {
+	if p.job != nil {
+		a.say("%s is busy with a %s", p.name, p.job.kind)
+		return
+	}
+	a.run([]Step{cmd("zpool", "scrub", p.name)}, "Scrub started on "+p.name, nil)
+}
+
+func (a *App) unused() (ds []*Disk, labels []string) {
+	for _, d := range a.n.disks {
+		if d.status() == "UNUSED" || d.pool == "" && d.holds == "" && !d.missing && !d.system {
+			ds = append(ds, d)
+			bay := ""
+			if d.bay != "" {
+				bay = "bay " + d.bay + "  "
+			}
+			labels = append(labels, fmt.Sprintf("%-7s  %6s  %s%s  %s", d.dev, d.size(), bay, d.model, d.serial))
+		}
+	}
+	return
+}
+
+// noDisks explains why there is nothing to pick from.
+func (a *App) noDisks() {
+	for _, d := range a.n.disks {
+		if d.status() == "HAS DATA" {
+			a.say("No blank disks. %s holds %s. Open disks and press x to erase it.", d.dev, d.holds)
+			return
+		}
+	}
+	a.say("No unused disks")
+}
+
+func (a *App) growPool(p *Pool) {
+	if p.job != nil {
+		a.say("%s is busy with a %s", p.name, p.job.kind)
+		return
+	}
+	if p.state != "ONLINE" {
+		a.say("Fix %s first, it is %s", p.name, strings.ToLower(p.state))
+		return
+	}
+	if len(p.data()) != 1 {
+		a.say("%s has several groups of disks. Platter cannot grow those yet.", p.name)
+		return
+	}
+	v := p.data()[0]
+	need := v.disks[0].bytes
+	for _, d := range v.disks {
+		need = min(need, d.bytes)
+	}
+	ds, labels := a.unused()
+	var fit []*Disk
+	var fl []string
+	for i, d := range ds {
+		if d.bytes >= need*.999 {
+			fit, fl = append(fit, d), append(fl, labels[i])
+		}
+	}
+	if len(ds) == 0 {
+		a.noDisks()
+		return
+	}
+	if len(fit) == 0 {
+		a.say("No unused disk is big enough for %s", p.name)
+		return
+	}
+	copies := v.kind != "raidz"
+	a.push(&Form{title: "Add a disk to " + p.name, button: "continue",
+		fields: []*Field{{label: "Disk", kind: kList, opts: fl}},
+		note: func(f *Form) string {
+			if copies {
+				return "It becomes one more full copy of everything, so the pool can lose another disk. The space stays the same."
+			}
+			return fmt.Sprintf("%s gets about %s bigger. It keeps the same protection and stays online while it spreads the data out.", p.name, size(need/tib*.93))
+		},
+		submit: func(f *Form) string {
+			d := fit[f.get("Disk").sel]
+			to := v.name
+			if copies {
+				to = v.disks[0].zpath
+			}
+			plan := []Step{blank(d), cmd("zpool", "attach", p.name, to, d.id)}
+			text := []string{d.dev + " joins " + p.name + "."}
+			if !copies {
+				text[0] += " A disk cannot be taken back out of a raidz pool later."
+			}
+			a.pop()
+			a.push(&Confirm{title: "Add " + d.dev + " to " + p.name + "?", need: d.dev, danger: true,
+				text: text, cmds: show(plan), yes: func() { a.run(plan, d.dev+" is joining "+p.name, nil) }})
+			return ""
+		}})
+}
+
+var layouts = []string{"mirror", "raidz1", "raidz2", "raidz3", "single"}
+var leastDisks = map[string]int{"mirror": 2, "raidz1": 3, "raidz2": 4, "raidz3": 5, "single": 1}
+
+func createPool(c *Config, name, layout string, ds []*Disk) []Step {
+	var plan []Step
+	argv := []string{"zpool", "create", "-o", "ashift=12", "-o", "autotrim=on", "-O", "compression=lz4", "-O", "atime=off", "-O", "xattr=sa", name}
+	if layout != "single" {
+		argv = append(argv, layout)
+	}
+	for _, d := range ds {
+		plan = append(plan, blank(d))
+		argv = append(argv, d.id)
+	}
+	plan = append(plan, cmd(argv...))
+	return append(plan, adopt(c, name)...)
+}
+
+// adopt records a pool as expected at boot and turns on its monthly scrub.
+func adopt(c *Config, name string) []Step {
+	have := false
+	for _, p := range c.Pools {
+		have = have || p == name
+	}
+	if !have {
+		c.Pools = append(c.Pools, name)
+	}
+	return []Step{c.save(), cmd("systemctl", "enable", "--now", "zfs-scrub-monthly@"+name+".timer")}
+}
+
+func (a *App) newPool() {
+	ds, labels := a.unused()
+	if len(ds) == 0 {
+		a.noDisks()
+		return
+	}
+	picked := func(f *Form) (o []*Disk) {
+		for i, on := range f.get("Disks").on {
+			if on {
+				o = append(o, ds[i])
+			}
+		}
+		return
+	}
+	a.push(&Form{title: "New pool", button: "continue",
+		fields: []*Field{
+			{label: "Name", kind: kText},
+			{label: "Disks", kind: kMulti, opts: labels, on: make([]bool, len(ds))},
+			{label: "Layout", kind: kChoice, opts: layouts},
+		},
+		note: func(f *Form) string {
+			p, l := picked(f), layouts[f.get("Layout").sel]
+			if len(p) < leastDisks[l] {
+				return fmt.Sprintf("%s needs at least %s, %d picked.", l, count(leastDisks[l], "disk", "disks"), len(p))
+			}
+			s := fmt.Sprintf("About %s usable. ", size(usable(l, p)))
+			switch l {
+			case "single":
+				s += "If any disk dies, the whole pool is lost."
+			case "mirror":
+				s += "Survives until the last disk."
+			case "raidz1":
+				s += "Survives one dead disk."
+			case "raidz2":
+				s += "Survives two dead disks."
+			case "raidz3":
+				s += "Survives three dead disks."
+			}
+			for _, d := range p {
+				if d.bytes != p[0].bytes && l != "single" {
+					s += " The disks are different sizes, so the bigger ones are partly wasted."
+					break
+				}
+			}
+			return s
+		},
+		submit: func(f *Form) string {
+			name, l, p := f.get("Name").text, layouts[f.get("Layout").sel], picked(f)
+			if e := a.poolName(name); e != "" {
+				return e
+			}
+			if len(p) < leastDisks[l] {
+				return fmt.Sprintf("Pick at least %s for %s", count(leastDisks[l], "disk", "disks"), l)
+			}
+			var devs []string
+			for _, d := range p {
+				devs = append(devs, d.dev)
+			}
+			plan := createPool(a.n.cfg.clone(), name, l, p)
+			a.pop()
+			a.push(&Confirm{title: "Create " + name + "?", danger: true, need: name,
+				text: []string{"Uses all of " + strings.Join(devs, ", ") + "."}, cmds: show(plan),
+				yes: func() {
+					a.run(plan, name+" is ready", func() {
+						for i, x := range a.n.pools {
+							if x.name == name {
+								a.cur[pPool] = i
+							}
+						}
+					})
+				}})
+			return ""
+		}})
+}
+
+func (a *App) poolName(name string) string {
+	if !goodName.MatchString(name) {
+		return nameHelp
+	}
+	if a.n.pool(name) != nil {
+		return "There is already a pool called " + name
+	}
+	for _, p := range a.n.cfg.Pools {
+		if p == name {
+			return "There is a missing pool called " + name + ", pick another name"
+		}
+	}
+	for _, bad := range []string{"mirror", "raidz", "draid", "spare", "log"} {
+		if strings.HasPrefix(name, bad) {
+			return "ZFS keeps that name for itself"
+		}
+	}
+	if _, err := os.Lstat("/" + name); err == nil {
+		return "There is already a /" + name + " on this server"
+	}
+	return ""
+}
+
+type found struct{ name, id, state, note string }
+
+var impLine = regexp.MustCompile(`(?m)^\s*(pool|id|state|status|action): (.*)$`)
+
+// importable parses `zpool import`, which has no JSON form.
+func importable(out string) (o []found) {
+	for _, m := range impLine.FindAllStringSubmatch(out, -1) {
+		if m[1] == "pool" {
+			o = append(o, found{name: m[2]})
+			continue
+		}
+		if len(o) == 0 {
+			continue
+		}
+		p := &o[len(o)-1]
+		switch m[1] {
+		case "id":
+			p.id = m[2]
+		case "state":
+			p.state = m[2]
+		case "status":
+			p.note = m[2]
+		}
+	}
+	return
+}
+
+func (a *App) importPool() {
+	out, err := read("zpool", "import", "-d", "/dev/disk/by-id")
+	ps := importable(string(out))
+	if len(ps) == 0 {
+		if err != nil && !strings.Contains(err.Error(), "no pools available") {
+			a.say("%s", oneLine(err.Error()))
+			return
+		}
+		a.say("No pool to import on the attached disks")
+		return
+	}
+	var l []string
+	for _, p := range ps {
+		l = append(l, fmt.Sprintf("%-12s %-9s id %s", p.name, p.state, p.id))
+	}
+	a.push(&Form{title: "Import a pool", button: "continue",
+		fields: []*Field{{label: "Pool", kind: kList, opts: l}},
+		note: func(f *Form) string {
+			if s := ps[f.get("Pool").sel].note; s != "" {
+				return s
+			}
+			return "It keeps its data, folders and snapshots. Nothing in it is shared until you say so."
+		},
+		submit: func(f *Form) string {
+			p := ps[f.get("Pool").sel]
+			if a.n.pool(p.name) != nil {
+				return "There is already a pool called " + p.name
+			}
+			if !safePath.MatchString(p.name) {
+				return "Platter cannot use that name"
+			}
+			argv := []string{"zpool", "import", "-d", "/dev/disk/by-id"}
+			text := []string{"Its data stays as it is."}
+			forced := strings.Contains(p.note, "last accessed by another system")
+			if forced {
+				argv = append(argv, "-f")
+				text = append(text, "It was last used by another machine. If that machine still has it open, using it from both will destroy it. Make sure it is off or has let go of the pool.")
+			}
+			plan := append([]Step{cmd(append(argv, p.id)...)}, adopt(a.n.cfg.clone(), p.name)...)
+			need := ""
+			if forced {
+				need = p.name
+			}
+			a.pop()
+			a.push(&Confirm{title: "Import " + p.name + "?", danger: forced, need: need, text: text, cmds: show(plan),
+				yes: func() { a.run(plan, p.name+" is in", nil) }})
+			return ""
+		}})
+}
+
+// ---- Disks ----
+
+func (a *App) testDisk(d *Disk) {
+	switch {
+	case d.failed():
+		a.say("%s is not responding, so it cannot be tested", d.dev)
+		return
+	case !d.smart():
+		a.say("%s has no self test", d.dev)
+		return
+	case d.h.TestPct >= 0:
+		a.say("Already testing %s", d.dev)
+		return
+	}
+	a.push(&Form{title: "Test " + d.dev, button: "start",
+		fields: []*Field{{label: "Test", kind: kList, opts: []string{"Short, a couple of minutes", "Long, reads the whole disk, hours on a big one"}}},
+		note: func(*Form) string {
+			return "The disk stays in use. Short tests already run weekly and long ones monthly."
+		},
+		submit: func(f *Form) string {
+			kind := []string{"short", "long"}[f.get("Test").sel]
+			a.pop()
+			a.run([]Step{cmd("smartctl", "-t", kind, d.path), cmd("systemctl", "start", "platter-check.service")}, "Test started on "+d.dev, nil)
+			return ""
+		}})
+}
+
+func (a *App) light(d *Disk) {
+	l := bayLight(d.dev)
+	if l == "" {
+		a.say("%s is not in a bay with a light Platter can switch", d.dev)
+		return
+	}
+	v, m := "1", "The light on bay "+d.bay+" is on. Press l again to stop."
+	if d.blink {
+		v, m = "0", "Light off"
+	}
+	a.run([]Step{do("echo "+v+" > "+l, func() error { return os.WriteFile(l, []byte(v), 0644) })}, m, nil)
+}
+
+func (a *App) erase(d *Disk) {
+	switch {
+	case d.system:
+		a.say("%s runs this server", d.dev)
+		return
+	case d.pool != "":
+		a.say("%s is part of %s", d.dev, d.pool)
+		return
+	case d.holds == "":
+		a.say("%s is already blank", d.dev)
+		return
+	}
+	plan := []Step{wipe(d)}
+	a.push(&Confirm{title: "Erase " + d.dev + "?", danger: true, need: d.dev,
+		text: []string{fmt.Sprintf("%s, %s, serial %s. It holds %s.", d.model, d.size(), d.serial, d.holds), "Afterwards nothing on it can be reached and it can go in a pool."},
+		cmds: show(plan), yes: func() { a.run(plan, d.dev+" is blank", nil) }})
+}
+
+func (a *App) replace(d *Disk) {
+	p := a.n.pool(d.pool)
+	if p == nil {
+		a.say("%s is not in a pool", d.dev)
+		return
+	}
+	if p.job != nil && p.job.kind != "scrub" {
+		a.say("Wait for the %s on %s to finish", p.job.kind, p.name)
+		return
+	}
+	ds, labels := a.unused()
+	need := d.bytes
+	if need == 0 { // a missing disk nothing is known about: its neighbours will do
+		for _, v := range p.vdevs {
+			for _, o := range v.disks {
+				if v.name == d.vdev && o.bytes > 0 && (need == 0 || o.bytes < need) {
+					need = o.bytes
+				}
+			}
+		}
+	}
+	var fit []*Disk
+	var fl []string
+	for i, x := range ds {
+		if x.bytes >= need*.999 {
+			fit, fl = append(fit, x), append(fl, labels[i])
+		}
+	}
+	if len(ds) == 0 {
+		a.noDisks()
+		return
+	}
+	if len(fit) == 0 {
+		a.say("Put in a blank disk of at least %s first", diskSize(need))
+		return
+	}
+	a.push(&Form{title: "Replace " + d.dev + " (" + d.serial + ")", button: "continue",
+		fields: []*Field{{label: "New disk", kind: kList, opts: fl}},
+		note: func(*Form) string {
+			if d.failed() {
+				return "The pool rebuilds onto the new disk from the ones that are left."
+			}
+			return "The old disk keeps working until the new one has a full copy, so protection never drops."
+		},
+		submit: func(f *Form) string {
+			x := fit[f.get("New disk").sel]
+			// The guid works even when the old disk is gone.
+			plan := []Step{blank(x), cmd("zpool", "replace", p.name, d.guid, x.id)}
+			a.pop()
+			a.push(&Confirm{title: "Replace " + d.dev + " with " + x.dev + "?", danger: true, need: x.dev,
+				text: []string{"When the copy is done, take out the disk with serial " + d.serial + "."},
+				cmds: show(plan), yes: func() { a.run(plan, "Rebuilding onto "+x.dev, nil) }})
+			return ""
+		}})
+}
+
+// ---- Shares ----
+
+func (a *App) readAccess(f *Form, s *ShareCfg) string {
+	s.Access = map[string]int{}
+	for _, p := range a.n.who() {
+		if v := f.get(p).sel; v > 0 {
+			s.Access[p] = v
+		}
+	}
+	s.SMB, s.NFS = f.get("SMB").on[0], f.get("NFS").on[0]
+	s.NFSNet, s.NFSWrite = strings.Join(splitList(f.get("NFS devices").text), " "), f.get("NFS access").sel == 1
+	s.KeepPerms = f.get("Linux perms").on[0]
+	if s.NFS {
+		if s.NFSNet == "" {
+			return "Say which devices may use NFS"
+		}
+		for _, w := range splitList(s.NFSNet) {
+			if !goodNFS.MatchString(w) {
+				return w + " is not an address, a network or a host name"
+			}
+		}
+	}
+	return ""
+}
+
+func (a *App) folderFields(s ShareCfg, isFolder func(*Form) bool) []*Field {
+	smb := func(f *Form) bool { return isFolder(f) && f.get("SMB").on[0] }
+	nfs := func(f *Form) bool { return isFolder(f) && f.get("NFS").on[0] }
+	w := 0
+	if s.NFSWrite {
+		w = 1
+	}
+	fs := []*Field{
+		{label: "SMB", kind: kToggle, on: []bool{s.SMB}, show: isFolder},
+		{label: "NFS", kind: kToggle, on: []bool{s.NFS}, show: isFolder},
+		{label: "Who can use it over SMB", kind: kInfo, show: smb},
+	}
+	for _, p := range a.n.who() {
+		fs = append(fs, &Field{label: p, kind: kChoice, opts: []string{"no", "read", "read/write"}, sel: s.Access[p], show: smb})
+	}
+	if len(a.n.cfg.People) == 0 {
+		fs[len(fs)-1].hint = "Add people first with p on the shares screen."
+	}
+	return append(fs,
+		&Field{label: "Which devices can use it over NFS", kind: kInfo, show: nfs},
+		&Field{label: "NFS devices", kind: kText, text: s.NFSNet, show: nfs, hint: "Addresses or networks, with spaces between them."},
+		&Field{label: "NFS access", kind: kChoice, opts: []string{"read", "read/write"}, sel: w, show: nfs},
+		&Field{label: "Linux perms", kind: kToggle, on: []bool{s.KeepPerms}, show: nfs, hint: "Keep real owners and modes. For containers, mostly."},
+	)
+}
+
+// lan guesses the local network, which is who NFS is usually for.
+func (n *NAS) lan() string {
+	if i := strings.LastIndex(n.net4.Addr, "/24"); i > 0 {
+		return n.net4.Addr[:strings.LastIndex(n.net4.Addr, ".")] + ".0/24"
+	}
+	return ""
+}
+
+func (a *App) newShare() {
+	n := a.n
+	if len(n.pools) == 0 {
+		a.say("Make a pool first")
+		return
+	}
+	var pools []string
+	for _, p := range n.pools {
+		pools = append(pools, p.name)
+	}
+	first := ShareCfg{SMB: true, Access: map[string]int{}, NFSNet: n.lan()}
+	if len(n.cfg.People) > 0 {
+		first.Access[n.cfg.People[0].Name] = accWrite
+	}
+	folder := func(f *Form) bool { return f.get("Type").sel == 0 }
+	block := func(f *Form) bool { return !folder(f) }
+	fs := []*Field{
+		{label: "Name", kind: kText},
+		{label: "Pool", kind: kChoice, opts: pools},
+		{label: "Type", kind: kChoice, opts: []string{"folder", "iSCSI disk"}},
+	}
+	fs = append(fs, a.folderFields(first, folder)...)
+	fs = append(fs,
+		&Field{label: "Size in GB", kind: kText, text: "100", show: block, hint: "Space is only used as it is written to."},
+		&Field{label: "Allowed", kind: kText, show: block, hint: "The initiator name of the machine that will use it."},
+	)
+	a.push(&Form{title: "New share", button: "continue", fields: fs, submit: func(f *Form) string {
+		s := &ShareCfg{Name: f.get("Name").text, Hourly: 24, Daily: 14, Weekly: 8, Monthly: 6}
+		pool := n.pool(pools[f.get("Pool").sel])
+		path := pool.name + "/" + s.Name
+		if e := a.shareName(s.Name); e != "" {
+			return e
+		}
+		if n.byPath(path) != nil {
+			return path + " already exists"
+		}
+		c := n.cfg.clone()
+		c.Shares[path] = s
+		var plan []Step
+		if block(f) {
+			g, err := strconv.Atoi(f.get("Size in GB").text)
+			if err != nil || g < 1 {
+				return "Size should be a whole number of GB"
+			}
+			if float64(g)/1024 > pool.free() {
+				return fmt.Sprintf("%s only has %s free", pool.name, size(pool.free()))
+			}
+			if e := allowed(f, s); e != "" {
+				return e
+			}
+			s.Target = iqn(n.host, s.Name)
+			plan = append([]Step{cmd("zfs", "create", "-s", "-V", fmt.Sprintf("%dG", g), "-o", "volblocksize=16k", path)}, targetUp(path, s)...)
+			plan = append(plan, c.save())
+		} else {
+			if e := a.readAccess(f, s); e != "" {
+				return e
+			}
+			if !s.SMB && !s.NFS {
+				return "Turn on SMB, NFS or both"
+			}
+			plan = []Step{cmd("zfs", "create", path), cmd("chown", owner+":"+owner, "/"+path), cmd("chmod", "0775", "/"+path)}
+			if m := n.poolMount(pool.name); m != "" && m != "/"+pool.name {
+				plan[1], plan[2] = cmd("chown", owner+":"+owner, m+"/"+s.Name), cmd("chmod", "0775", m+"/"+s.Name)
+				c.mounts = map[string]string{path: m + "/" + s.Name}
+				for k, v := range n.cfg.mounts {
+					c.mounts[k] = v
+				}
+			}
+			plan = append(plan, publish(c)...)
+		}
+		a.pop()
+		a.push(&Confirm{title: "Create " + s.Name + "?", text: []string{"Snapshots are on by default: 24 hourly, 14 daily, 8 weekly and 6 monthly."}, cmds: show(plan),
+			yes: func() {
+				a.run(plan, s.Name+" is live", func() {
+					for i, x := range a.n.shares {
+						if x.path == path {
+							a.cur[pShares] = i
+						}
+					}
+				})
+			}})
+		return ""
+	}})
+}
+
+// poolMount is where a pool's top folder sits. Pools Platter makes use /name.
+func (n *NAS) poolMount(pool string) string {
+	out, err := read("zfs", "get", "-H", "-o", "value", "mountpoint", pool)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (a *App) shareName(name string) string {
+	if !goodName.MatchString(name) {
+		return nameHelp
+	}
+	for _, bad := range []string{"global", "homes", "printers", "print"} {
+		if name == bad {
+			return "Samba keeps that name for itself"
+		}
+	}
+	if a.n.share(name) != nil {
+		return "There is already a share called " + name
+	}
+	return ""
+}
+
+func allowed(f *Form, s *ShareCfg) string {
+	l := splitList(strings.ToLower(f.get("Allowed").text))
+	if len(l) == 0 {
+		return "Say which machine may use it"
+	}
+	for _, i := range l {
+		if !goodIQN.MatchString(i) {
+			return "An initiator name looks like iqn.1993-08.org.debian:01:abc123"
+		}
+	}
+	s.Initiator = strings.Join(l, " ")
+	return ""
+}
+
+func (a *App) editShare(s *Share) {
+	n := a.n
+	if s.missing {
+		a.say("%s is not here, so there is nothing to edit", s.name)
+		return
+	}
+	if !safePath.MatchString(s.path) || strings.Contains(s.path, "..") {
+		a.say("Platter cannot share a folder with that name")
+		return
+	}
+	o := s.c()
+	if o.Access == nil {
+		o.Access = map[string]int{}
+	}
+	// Folders that came in with a pool can have names Platter would not pick.
+	if s.cfg == nil {
+		o.Name = strings.Trim(regexp.MustCompile(`[^a-z0-9-]+`).ReplaceAllString(strings.ToLower(s.name), "-"), "-")
+		if !goodName.MatchString(o.Name) {
+			o.Name = "share-" + o.Name
+		}
+		if x := n.share(o.Name); x != nil && x != s {
+			o.Name = s.pool + "-" + o.Name
+		}
+	}
+	if s.block {
+		a.push(&Form{title: "Edit " + s.name, button: "continue", fields: []*Field{
+			{label: "Size in GB", kind: kText, text: fmt.Sprintf("%.6g", s.sizeG)},
+			{label: "Allowed", kind: kText, text: o.Initiator, hint: "Initiator names, with spaces between them."},
+		}, note: func(*Form) string {
+			return "It can grow but not shrink. Grow the filesystem inside the VM afterwards."
+		}, submit: func(f *Form) string {
+			g, err := strconv.ParseFloat(f.get("Size in GB").text, 64)
+			if err != nil || g < s.sizeG*.99999 {
+				return fmt.Sprintf("Size has to be a number, %.6g or more", s.sizeG)
+			}
+			if p := n.pool(s.pool); p != nil && (g-s.sizeG)/1024 > p.free() {
+				return fmt.Sprintf("%s only has %s free", p.name, size(p.free()))
+			}
+			was := o
+			if e := allowed(f, &o); e != "" {
+				return e
+			}
+			var plan []Step
+			if g > s.sizeG*1.00001 {
+				if g != float64(int(g)) {
+					return "Use a whole number of GB"
+				}
+				plan = append(plan, cmd("zfs", "set", fmt.Sprintf("volsize=%dG", int(g)), s.path))
+			}
+			if o.Target == "" {
+				o.Target = iqn(n.host, o.Name)
+				plan = append(plan, targetUp(s.path, &o)...)
+			} else if !s.live {
+				plan = append(plan, targetUp(s.path, &o)...)
+			} else {
+				plan = append(plan, targetAllow(&was, o.Initiator)...)
+			}
+			c := n.cfg.clone()
+			c.Shares[s.path] = &o
+			a.pop()
+			a.confirmSave(o.Name, "", append(plan, c.save()))
+			return ""
+		}})
+		return
+	}
+	if o.NFSNet == "" {
+		o.NFSNet = n.lan()
+	}
+	a.push(&Form{title: s.name + ": who can use this?", button: "continue", fields: a.folderFields(o, func(*Form) bool { return true }), submit: func(f *Form) string {
+		if e := a.readAccess(f, &o); e != "" {
+			return e
+		}
+		c := n.cfg.clone()
+		c.Shares[s.path] = &o
+		var plan []Step
+		text := ""
+		if (o.SMB || o.NFS) && !o.KeepPerms && !ownedByUs(s.mount) {
+			plan = append(plan, cmd("chown", "-R", owner+":"+owner, s.mount), cmd("chmod", "-R", "u+rwX", s.mount))
+			text = "The files in here belong to other accounts, so they are handed to Platter first. That forgets who owned them. To keep the owners, use NFS with Linux perms on."
+		}
+		plan = append(plan, publish(c)...)
+		if s.c().SMB {
+			plan = append(plan, try("smbcontrol", "smbd", "close-share", o.Name)) // so lost access takes effect now
+		}
+		a.pop()
+		a.confirmSave(o.Name, text, plan)
+		return ""
+	}})
+}
+
+func ownedByUs(path string) bool {
+	uid, _ := ownerIDs()
+	return ownerOf(path) == uid
+}
+
+func (a *App) confirmSave(name, text string, plan []Step) {
+	c := &Confirm{title: "Save " + name + "?", cmds: show(plan), yes: func() { a.run(plan, name+" saved", nil) }}
+	if text != "" {
+		c.text = []string{text}
+	}
+	a.push(c)
+}
+
+// unshare stops sharing a set of folders and disks and forgets their settings.
+func unshare(c *Config, on []*Share) (plan []Step) {
+	files := false
+	for _, s := range on {
+		if s.live {
+			plan = append(plan, targetDown(s.cfg)...)
+		}
+		files = files || s.c().SMB || s.c().NFS
+		delete(c.Shares, s.path)
+	}
+	if !files {
+		return append(plan, c.save())
+	}
+	plan = append(plan, publish(c)...)
+	for _, s := range on {
+		if s.c().SMB && c.any(hasSMB) {
+			plan = append(plan, try("smbcontrol", "smbd", "close-share", s.c().Name))
+		}
+	}
+	return
+}
+
+func (a *App) deleteShare(s *Share) {
+	n := a.n
+	c := n.cfg.clone()
+	if s.missing {
+		plan := unshare(c, []*Share{s})
+		a.push(&Confirm{title: "Forget the settings for " + s.name + "?", text: []string{"No data is touched."}, cmds: show(plan),
+			yes: func() { a.run(plan, "Forgotten", nil) }})
+		return
+	}
+	for _, o := range n.shares {
+		if strings.HasPrefix(o.origin, s.path+"@") {
+			a.say("Delete %s first, it was opened from a snapshot of this", o.name)
+			return
+		}
+	}
+	a.ifUsed(s, "What will deleting "+s.name+" break?", "Everyone below is cut off straight away.", func() {
+		plan := append(unshare(c, []*Share{s}), cmd("zfs", "destroy", "-r", "-f", s.path))
+		stop := " To stop sharing it but keep the files, edit it and turn SMB and NFS off."
+		if s.block {
+			stop = ""
+		}
+		a.push(&Confirm{title: "Delete " + s.name + " and everything in it?", danger: true, need: s.name,
+			text: []string{fmt.Sprintf("Removes %s of data and %s. There is no undo.", size(s.used), count(len(n.snaps[s.path]), "snapshot", "snapshots")) + stop},
+			cmds: show(plan), yes: func() { a.run(plan, s.name+" is gone", nil) }})
+	})
+}
+
+// ---- People ----
+
+func (a *App) peopleMenu() {
+	n := a.n
+	var it []item
+	for _, p := range n.cfg.People {
+		c := 0
+		for _, s := range n.cfg.Shares {
+			if s.SMB && s.Access[p.Name] > 0 {
+				c++
+			}
+		}
+		it = append(it, item{p.Name, "can use " + count(c, "share", "shares"), func() {
+			a.push(&Menu{title: p.Name, items: []item{
+				{"New password", "", func() { a.password(p.Name) }},
+				{"Remove", "their access goes, the files stay", func() {
+					plan := dropPerson(a.n.cfg.clone(), p.Name)
+					a.push(&Confirm{title: "Remove " + p.Name + "?", danger: true, text: []string{"They lose access to every share. No files are deleted."},
+						cmds: show(plan), yes: func() { a.run(plan, p.Name+" is gone", nil) }})
+				}},
+			}})
+		}})
+	}
+	it = append(it, item{"Add someone", "a name and a password, nothing else", func() {
+		a.push(&Form{title: "Add someone", button: "add", fields: []*Field{{label: "Name", kind: kText}, {label: "Password", kind: kText, secret: true}},
+			note: func(*Form) string {
+				return "They start with no access. Give them some from each share. They can use shares but not log in to this server."
+			},
+			submit: func(f *Form) string {
+				name, pass := f.get("Name").text, f.get("Password").text
+				if !goodName.MatchString(name) || name == "guests" || name == owner {
+					return nameHelp
+				}
+				if a.n.cfg.person(name) {
+					return name + " is already here"
+				}
+				if u, err := user.Lookup(name); err == nil {
+					if id, _ := strconv.Atoi(u.Uid); id < 1000 || id >= 60000 {
+						return "This server uses that name itself"
+					}
+				}
+				if !plainText.MatchString(pass) {
+					return "They need a password"
+				}
+				plan := addPerson(a.n.cfg.clone(), name, pass)
+				a.pop()
+				a.run(plan, name+" added", nil)
+				return ""
+			}})
+	}})
+	a.push(&Menu{title: "People", items: it})
+}
+
+func (a *App) password(p string) {
+	a.push(&Form{title: "New password for " + p, fields: []*Field{{label: "Password", kind: kText, secret: true}}, submit: func(f *Form) string {
+		pass := f.get("Password").text
+		if !plainText.MatchString(pass) {
+			return "Type a password"
+		}
+		a.pop()
+		a.run([]Step{setPassword(p, pass)}, "Password changed for "+p, nil)
+		return ""
+	}})
+}
+
+// ---- Settings ----
+
+func (a *App) deliveryForm() *Form {
+	d := a.n.cfg.Deliver
+	b := func(v bool) int {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	dis := func(f *Form) bool { return f.get("Discord").on[0] }
+	nt := func(f *Form) bool { return f.get("ntfy").on[0] }
+	what := []string{"problems only", "everything"}
+	return &Form{title: "Where alerts go", button: "save and send a test",
+		fields: []*Field{
+			{label: "Discord", kind: kToggle, on: []bool{d.Discord}},
+			{label: "Webhook", kind: kText, text: d.Webhook, show: dis},
+			{label: "Discord gets", kind: kChoice, opts: what, sel: b(d.DiscordAll), show: dis},
+			{label: "ntfy", kind: kToggle, on: []bool{d.Ntfy}},
+			{label: "Server", kind: kText, text: d.URL, show: nt, hint: "Such as http://10.0.0.5:8090"},
+			{label: "Topic", kind: kText, text: d.Topic, show: nt},
+			{label: "ntfy gets", kind: kChoice, opts: what, sel: b(d.NtfyAll), show: nt},
+		},
+		note: func(f *Form) string {
+			if nt(f) {
+				return "Run ntfy on another machine. If it lives on this one, it cannot tell you that this one is down."
+			}
+			return "Alerts always show here as well."
+		},
+		submit: func(f *Form) string {
+			v := Delivery{dis(f), strings.TrimSpace(f.get("Webhook").text), f.get("Discord gets").sel == 1, nt(f), strings.TrimSpace(f.get("Server").text), strings.TrimSpace(f.get("Topic").text), f.get("ntfy gets").sel == 1}
+			if v.Discord && !strings.HasPrefix(v.Webhook, "https://") {
+				return "Discord needs a webhook address, starting with https://"
+			}
+			if v.Ntfy && (!strings.HasPrefix(v.URL, "http") || v.Topic == "") {
+				return "ntfy needs a server, starting with http, and a topic"
+			}
+			c := a.n.cfg.clone()
+			c.Deliver = v
+			host := a.n.host
+			plan := []Step{c.save()}
+			msg := "Saved. Alerts only show here."
+			for to, on := range map[string]bool{"discord": v.Discord, "ntfy": v.Ntfy} {
+				if on {
+					msg = "Saved, and a test is on its way"
+					plan = append(plan, do("send a test to "+to, func() error {
+						return send(to, v, host, &Alert{Sev: "info", Text: "Test from Platter", Detail: "Alerts will arrive here."})
+					}))
+				}
+			}
+			a.pop()
+			a.run(plan, msg, nil)
+			return ""
+		}}
+}
+
+func (a *App) system() *Form {
+	n := a.n
+	from := 0
+	if n.net4.DHCP {
+		from = 1
+	}
+	fixed := func(f *Form) bool { return f.get("Network").sel == 0 }
+	can := netSupported()
+	yes := func(*Form) bool { return can }
+	return &Form{title: "This server", button: "continue", fields: []*Field{
+		{label: "Name", kind: kText, text: n.host},
+		{label: "Network", kind: kChoice, opts: []string{"fixed address", "DHCP"}, sel: from, show: yes},
+		{label: "Address", kind: kText, text: n.net4.Addr, show: func(f *Form) bool { return can && fixed(f) }},
+		{label: "Gateway", kind: kText, text: n.net4.GW, show: func(f *Form) bool { return can && fixed(f) }},
+		{label: "DNS", kind: kText, text: n.net4.DNS, show: func(f *Form) bool { return can && fixed(f) }},
+	}, note: func(*Form) string {
+		if !can {
+			return "This server does not use netplan, so Platter cannot change its network yet."
+		}
+		return "Network changes undo themselves unless you confirm them, so a typo can't lock you out."
+	}, submit: func(f *Form) string {
+		name := f.get("Name").text
+		if !goodHost.MatchString(name) {
+			return nameHelp
+		}
+		v := Net{DHCP: !fixed(f), Addr: strings.TrimSpace(f.get("Address").text), GW: strings.TrimSpace(f.get("Gateway").text), DNS: strings.Join(splitList(f.get("DNS").text), " ")}
+		moved := can && (v.DHCP != n.net4.DHCP || !v.DHCP && v != n.net4)
+		if e := checkNet(v); moved && e != "" {
+			return e
+		}
+		if moved && name != n.host {
+			return "Change the name and the network one at a time"
+		}
+		a.pop()
+		switch {
+		case moved:
+			a.changeNet(v)
+		case name != n.host:
+			plan := renamePlan(n.host, name)
+			a.push(&Confirm{title: "Call this server " + name + "?", text: []string{"SMB addresses change with it. iSCSI targets keep the name they were made with."}, cmds: show(plan),
+				yes: func() { a.run(plan, "This server is now "+name, nil) }})
+		default:
+			a.say("Nothing changed")
+		}
+		return ""
+	}}
+}
+
+func (a *App) menu() *Menu {
+	return &Menu{title: appName, items: []item{
+		{"Theme", a.t.name, func() {
+			var it []item
+			for i := range themes {
+				it = append(it, item{themes[i].name, "", func() {
+					a.t = &themes[i]
+					c := a.n.cfg.clone()
+					c.Theme = themes[i].name
+					a.run([]Step{c.save()}, "", nil)
+				}})
+			}
+			a.push(&Menu{title: "Theme", items: it})
+		}},
+		{"People", "who can log in to shares", a.peopleMenu},
+		{"Alerts", "going to " + a.deliveryText(), func() { a.push(a.deliveryForm()) }},
+		{"This server", "name and network", func() { a.push(a.system()) }},
+		{"What Platter has run", "every change it made, newest last", a.showLog},
+		{"Quit to shell", "", func() { a.quit = true }},
+	}}
+}
+
+func (a *App) showLog() {
+	l := strings.Split(strings.TrimSpace(readRaw(logPath)), "\n")
+	if len(l) > 500 {
+		l = l[len(l)-500:]
+	}
+	a.push(&Viewer{title: logPath, lines: l, off: 1 << 20})
+}
+
+func (a *App) help() *Viewer {
+	return &Viewer{title: "Keys", lines: strings.Split(`== Dashboard
+1 to 6        show or hide a panel
+tab, arrows   move between panels
+enter         open the panel full screen
+esc           menu: theme, people, alerts, server, log
+
+== Inside a panel
+1 to 6        jump straight to another one
+up, down      pick a row
+esc           back to the dashboard
+The other keys are on the bottom edge of the box.
+
+== Anywhere
+w             show the config or commands behind this screen
+q             quit
+
+The mouse works too: click a panel, a row or a key hint.
+Every change shows what will run, and waits for you to say yes.`, "\n")}
+}

@@ -1,0 +1,170 @@
+package main
+
+import (
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fake is a server that only exists in these tests.
+func fake() *NAS {
+	n := &NAS{host: "test", on: map[string]bool{"smb": true}, snaps: map[string][]Snap{}, net4: Net{Addr: "10.0.0.2/24", GW: "10.0.0.1", DNS: "10.0.0.1"}, iface: "eth0",
+		cfg: &Config{People: []Person{{"nic", true}, {"kid", true}}, Pools: []string{"tank", "fast"}, Shares: map[string]*ShareCfg{
+			"tank/media": {Name: "media", SMB: true, NFS: true, NFSNet: "10.0.0.0/24", Access: map[string]int{"nic": 2, "kid": 1}, Hourly: 24, Daily: 7},
+			"fast/vm":    {Name: "vm", Target: "iqn.2026-12.lan.test:vm", Initiator: "iqn.1993-08.org.debian:01:pve"},
+			"gone/old":   {Name: "old", SMB: true}}}}
+	h := &Health{Smart: true, Temp: 35, Lat: 7, TestPct: -1, Hours: 9000, LastTest: "short: completed without error"}
+	for i := 0; i < 40; i++ {
+		h.Days = append(h.Days, Sample{time.Now().Add(time.Duration(i-40) * 12 * time.Hour), 34, 7, 0})
+	}
+	for i := 0; i < 8; i++ {
+		d := &Disk{dev: "sd" + string(rune('a'+i)), serial: fmt.Sprint("S", i), model: "TEST", bytes: 4e12, tb: 4, h: h, guid: fmt.Sprint(i)}
+		d.path, d.id, d.zpath = "/dev/"+d.dev, "/dev/disk/by-id/ata-TEST_"+d.serial, "/dev/disk/by-id/ata-TEST_"+d.serial+"-part1"
+		n.disks = append(n.disks, d)
+	}
+	pool := func(name, vd, kind string, ds ...*Disk) {
+		v := &Vdev{name: vd, kind: kind, state: "ONLINE", class: "normal", disks: ds}
+		for _, d := range ds {
+			d.pool, d.vdev, d.zstate = name, vd, "ONLINE"
+		}
+		n.pools = append(n.pools, &Pool{name: name, state: "ONLINE", size: 7, used: 2, vdevs: []*Vdev{v}, lastScrub: time.Now()})
+	}
+	pool("fast", "mirror-0", "mirror", n.disks[0], n.disks[1])
+	pool("tank", "raidz1-0", "raidz", n.disks[2], n.disks[3], n.disks[4])
+	n.disks[4].zstate, n.pools[1].state = "FAULTED", "DEGRADED"
+	n.disks[6].holds = "ext4"
+	n.disks[7].system, n.disks[7].holds = true, "mounted on /"
+	n.shares = []*Share{
+		{name: "vm", path: "fast/vm", pool: "fast", block: true, cfg: n.cfg.Shares["fast/vm"], sizeG: 100, used: .1, live: true, clients: []Client{{"pve", "10.0.0.3", "iSCSI", "disk attached", true}}},
+		{name: "old", path: "gone/old", pool: "gone", cfg: n.cfg.Shares["gone/old"], missing: true},
+		{name: "media", path: "tank/media", pool: "tank", cfg: n.cfg.Shares["tank/media"], used: 1, mount: "/tank/media", mounted: true},
+		{name: "plain", path: "tank/plain", pool: "tank", mount: "/tank/plain", mounted: true},
+	}
+	for i := 0; i < 12; i++ {
+		at := time.Now().Add(-time.Duration(i) * time.Hour)
+		n.snaps["tank/media"] = append(n.snaps["tank/media"], Snap{snapName("hourly", at), "hourly", at, .001})
+	}
+	n.alerts = []*Alert{{At: time.Now(), Sev: "bad", Text: "tank is degraded", Detail: "x", Disk: "sde"}, {At: time.Now(), Sev: "info", Text: "ok", Acked: true}}
+	return n
+}
+
+// Hammers the app with random keys, clicks and sizes, looking for panics.
+// Nothing it decides to do is carried out.
+func TestMonkey(t *testing.T) {
+	keys := []string{"1", "2", "3", "4", "5", "6", "tab", "shift+tab", "up", "down", "left", "right", "enter", "enter", "esc", "space",
+		"backspace", "a", "d", "e", "h", "l", "n", "p", "r", "s", "t", "w", "?", "x", "x"}
+	plans := 0
+	for seed := int64(0); seed < 40; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		a := newApp(fake())
+		for i := 0; i < 2500; i++ {
+			if rng.Intn(40) == 0 {
+				a.w, a.h = 1+rng.Intn(200), 1+rng.Intn(70)
+			}
+			if len(a.over) > 0 {
+				if c, ok := a.over[len(a.over)-1].(*Confirm); ok && rng.Intn(3) == 0 {
+					c.typed = c.need
+				}
+				if f, ok := a.over[len(a.over)-1].(*Form); ok && rng.Intn(6) == 0 && f.get("Name").kind == kText {
+					f.get("Name").text = string(rune('a'+rng.Intn(26))) + "x"
+				}
+			}
+			if rng.Intn(5) == 0 {
+				a.click(rng.Intn(a.w), rng.Intn(a.h))
+			} else {
+				k := keys[rng.Intn(len(keys))]
+				txt := ""
+				if len(k) == 1 {
+					txt = k
+				}
+				a.press(k, txt)
+			}
+			if len(a.cmds) > 0 { // pretend it ran, one way or the other
+				plans++
+				a.cmds = nil
+				m := doneMsg{n: fake(), ok: "done"}
+				if rng.Intn(4) == 0 {
+					m.err = &stepError{step: cmd("x"), err: fmt.Errorf("no"), left: []Step{cmd("y")}}
+				}
+				if rng.Intn(5) == 0 {
+					m.n = &NAS{cfg: &Config{Shares: map[string]*ShareCfg{}}, snaps: map[string][]Snap{}, on: map[string]bool{}}
+				}
+				a.finish(m)
+			}
+			a.render()
+			if len(a.over) > 5 {
+				t.Fatalf("windows piling up: %d", len(a.over))
+			}
+		}
+	}
+	if plans < 100 {
+		t.Fatalf("only %d changes tried", plans)
+	}
+}
+
+func TestSnapshotRules(t *testing.T) {
+	c := &ShareCfg{Hourly: 2, Daily: 1}
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.Local)
+	if d := strings.Join(due(c, nil, now), " "); d != "hourly daily" {
+		t.Fatal(d)
+	}
+	var l []Snap
+	for i := 0; i < 5; i++ {
+		at := now.Add(-time.Duration(i) * time.Hour)
+		l = append(l, Snap{name: snapName("hourly", at), kind: "hourly", at: at})
+	}
+	old := now.Add(-400 * 24 * time.Hour)
+	l = append(l, Snap{name: snapName("manual", old), kind: "manual", at: old}, Snap{name: "before-upgrade", kind: "other", at: old},
+		Snap{name: snapName("weekly", old), kind: "weekly", at: old})
+	if x := extra(c, l); len(x) != 3 || x[0] != l[2].name {
+		t.Fatalf("would delete %v", x)
+	}
+	if x := extra(&ShareCfg{}, l); x != nil {
+		t.Fatalf("turning snapshots off must not delete any: %v", x)
+	}
+}
+
+func TestSmart(t *testing.T) {
+	h := &Health{Days: []Sample{{At: time.Now().Add(-48 * time.Hour), Realloc: 2}}}
+	h.readSmart([]byte(`{"smart_status":{"passed":true},"temperature":{"current":41},"power_on_time":{"hours":100},"ata_smart_attributes":{"table":[{"id":5,"raw":{"value":4}},{"id":197,"raw":{"value":1}}]},
+	"ata_smart_data":{"self_test":{"status":{"value":249,"string":"in progress","remaining_percent":90}}},"ata_smart_self_test_log":{"standard":{"table":[{"type":{"string":"Short offline"},"status":{"string":"Completed: read failure","passed":false},"lifetime_hours":50}]}}}`))
+	if !h.Smart || h.Realloc != 4 || h.Pending != 1 || h.reallocWeek() != 2 || !h.TestBad || h.TestPct < .09 || h.TestPct > .11 || !h.trouble() {
+		t.Fatalf("%+v", h)
+	}
+}
+
+func TestSambaAccess(t *testing.T) {
+	s := smbConf(fake().cfg)
+	for _, want := range []string{"valid users = nic kid", "write list = nic", "read only = yes", "force user = platter", "path = /tank/media"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in\n%s", want, s)
+		}
+	}
+}
+
+func TestNames(t *testing.T) {
+	for _, bad := range []string{"iqn.1993-08.org.debian:01:x; rm", "", "pve1"} {
+		if goodIQN.MatchString(bad) {
+			t.Error(bad)
+		}
+	}
+	for _, bad := range []string{"10.0.0.1(rw)", "a b", "-x"} {
+		if goodNFS.MatchString(bad) {
+			t.Error(bad)
+		}
+	}
+	for _, v := range []Net{{Addr: "192.168.1.10", GW: "192.168.1.1", DNS: "1.1.1.1"}, {Addr: "192.168.1.10/24", GW: "10.0.0.1", DNS: "1.1.1.1"}, {Addr: "192.168.1.10/24", GW: "192.168.1.10", DNS: "1.1.1.1"}, {Addr: "192.168.1.10/24", GW: "192.168.1.1", DNS: "x"}} {
+		if checkNet(v) == "" {
+			t.Errorf("accepted %+v", v)
+		}
+	}
+}
+
+func TestImportList(t *testing.T) {
+	l := importable("   pool: tank\n     id: 123\n  state: ONLINE\nstatus: The pool was last accessed by another system.\n action: x\n config:\n\n\ttank ONLINE\n\n   pool: b\n     id: 9\n  state: DEGRADED\n")
+	if len(l) != 2 || l[0].id != "123" || !strings.Contains(l[0].note, "last accessed by another system") || l[1].name != "b" {
+		t.Fatalf("%+v", l)
+	}
+}
