@@ -153,3 +153,7 @@ It is one Go program built on [Bubble Tea](https://github.com/charmbracelet/bubb
   only runs on a VM with six spare disks whose serials start with `RIG`.
 - `shots_test.go` (tag `shots`) draws the screens on this page from an invented server.
 </details>
+
+## License
+
+[GPL-3.0](LICENSE). Use it, change it and share it. If you share a changed version, share its source too.
