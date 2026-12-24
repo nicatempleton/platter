@@ -42,7 +42,7 @@ file back. Platter does that over SSH, in one app, and stays out of the way.
 |---|---|
 | **Pools** | Create, import, grow, scrub, replace a dead disk, destroy. Mirror, raidz1, raidz2, raidz3 or single |
 | **Shares** | SMB, NFS and iSCSI. Each person gets none, read, or read/write. No ACL maze |
-| **Snapshots** | Hourly, daily, weekly and monthly. Open an old version beside the live one, or roll back. Works with Windows "Previous Versions" |
+| **Snapshots** | Hourly, daily, weekly and monthly. Open an old version beside the live one, or roll back. Offered to Windows as "Previous Versions" |
 | **Disk health** | SMART, scheduled self tests, and 30 days of temperature, latency and bad sectors |
 | **Alerts** | Discord and ntfy, with retries when they can't be reached |
 | **Live view** | Throughput, network and how busy each disk is, once a second |
@@ -103,6 +103,7 @@ network undo, and coming back after a reboot.
 **Not proven yet**
 - SMART readings and the bay light on physical disks
 - Alerts to the real Discord and ntfy services, only to a stand-in
+- "Previous Versions" on a real Windows machine, only with a Linux client
 - Long-term use
 
 **Not built yet**
