@@ -114,7 +114,9 @@ a pool filled to the last byte, and a Proxmox VM running from an iSCSI disk. Eve
 - "Previous Versions" on a real Windows machine, only with a Linux client
 - Long-term use
 
-**Not built yet**
+**Roadmap: not built yet, in no particular order**
+- Home folders: a private SMB folder for each person, that only they can open
+- Network teaming: two or more network ports working as one, for failover or more bandwidth (LACP)
 - Log, cache and spare disks
 - UPS shutdown
 - System updates and SSH settings
