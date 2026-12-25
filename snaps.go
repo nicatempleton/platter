@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,7 +13,7 @@ func snapName(kind string, t time.Time) string { return kind + "-" + t.Format("2
 func due(c *ShareCfg, have []Snap, now time.Time) (o []string) {
 	newest := map[string]time.Time{}
 	for _, s := range have {
-		if s.at.After(newest[s.kind]) {
+		if s.at.After(newest[s.kind]) && !s.at.After(now.Add(10*time.Minute)) { // the clock was wrong once
 			newest[s.kind] = s.at
 		}
 	}
@@ -63,7 +64,9 @@ func takeSnapshots() error {
 		}
 		for _, k := range due(s.cfg, n.snaps[s.path], now) {
 			// One at a time: ZFS will not take two of the same folder at once.
-			if err := runPlan([]Step{cmd("zfs", "snapshot", s.path+"@"+snapName(k, now))}); err != nil && !strings.Contains(err.Error(), "already exists") {
+			// This does not wait for changes made in the app. They can take
+			// hours, and a snapshot fits in between.
+			if err := runSteps([]Step{cmd("zfs", "snapshot", s.path+"@"+snapName(k, now))}); err != nil && !strings.Contains(err.Error(), "already exists") && !strings.Contains(err.Error(), "does not exist") {
 				failed = append(failed, s.name+": "+err.Error())
 			}
 		}
@@ -80,14 +83,20 @@ func takeSnapshots() error {
 	}
 	// Clear out old ones only after reading back what is really there.
 	n = collect()
+	if n.cfgErr != "" || n.err != "" {
+		return errors.New(n.cfgErr + n.err)
+	}
 	var plan []Step
 	for _, s := range n.shares {
 		if s.cfg == nil || s.missing {
 			continue
 		}
-		if x := extra(s.cfg, n.snaps[s.path]); len(x) > 0 {
-			plan = append(plan, try("zfs", "destroy", s.path+"@"+strings.Join(x, ",")))
+		// Each on its own, because one that is in use would save all the others.
+		for _, x := range extra(s.cfg, n.snaps[s.path]) {
+			if !n.opened[s.path+"@"+x] {
+				plan = append(plan, try("zfs", "destroy", s.path+"@"+x))
+			}
 		}
 	}
-	return runPlan(plan)
+	return runSteps(plan)
 }

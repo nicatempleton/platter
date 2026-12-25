@@ -41,7 +41,8 @@ type Health struct {
 	TestPct             float64 // below zero when idle
 	Days                []Sample
 	IOs, Ms             float64 // counters at the last check
-	Slow                int     // checks in a row it lagged its siblings
+	Slow                int     // goes up with each check it lags its siblings, down when not
+	Hot                 bool    // until it is well below the limit again
 	Short, Long         time.Time
 }
 
@@ -212,9 +213,14 @@ func check() error {
 			continue
 		}
 		if s, ok := n.siblingLat(d); ok && d.h.Lat > 3*s && d.h.Lat > 10 {
-			d.h.Slow++
+			d.h.Slow = min(d.h.Slow+1, 6)
 		} else {
-			d.h.Slow = 0
+			d.h.Slow = max(d.h.Slow-1, 0)
+		}
+		if limit := map[bool]float64{true: 70, false: 52}[d.ssd]; d.h.Temp >= limit {
+			d.h.Hot = true
+		} else if d.h.Temp < limit-4 {
+			d.h.Hot = false // a disk that hovers at the limit is one alert, not fifty
 		}
 	}
 	hf.Boot, hf.At = boot, time.Now()
@@ -228,7 +234,13 @@ func check() error {
 		}
 	}
 	fresh = append(fresh, recovered(n, hf.Open)...)
+	was := hf.Open
 	hf.Open = map[string]string{}
+	for k, t := range was {
+		if n.blind != "" && strings.HasPrefix(k, "pool-") {
+			hf.Open[k] = t // nothing is known about these now
+		}
+	}
 	for k, a := range found {
 		hf.Open[k] = a.Text
 	}
@@ -376,6 +388,9 @@ func problems(n *NAS) map[string]*Alert {
 				det += "Open the disk and press r to replace it."
 				dev = strings.SplitN(who[0], " (", 2)[0]
 			}
+			if p.state == "SUSPENDED" {
+				det = "Too many of its disks stopped answering at once, so ZFS paused everything on it. That is often a cable, a controller or power. Get the disks back, then open the pool and press c."
+			}
 			o["pool-state:"+p.name+":"+p.state] = &Alert{Sev: "bad", Text: p.name + " is " + strings.ToLower(p.state), Detail: det, Disk: dev}
 		case p.errors > 0:
 			o["pool-errors:"+p.name] = &Alert{Sev: "bad", Text: p.name + " has damaged data", Detail: "ZFS found errors it could not repair. zpool status -v " + p.name + " lists the files."}
@@ -383,6 +398,9 @@ func problems(n *NAS) map[string]*Alert {
 		if k, a := fullness(p, n.cfg.iscsiOn(p.name)); a != nil {
 			o[k] = a
 		}
+	}
+	if n.blind != "" && len(n.cfg.Pools) > 0 {
+		o["pools-blind"] = &Alert{Sev: "bad", Text: "ZFS does not answer", Detail: "The state of the pools is unknown: " + oneLine(n.blind) + ". A pool that lost its disks can do this."}
 	}
 	for _, p := range n.lost {
 		o["pool-lost:"+p] = &Alert{Sev: "bad", Text: p + " did not come up", Detail: "Its disks may be missing or slow to appear. Open pools and press i to look for it."}
@@ -392,7 +410,7 @@ func problems(n *NAS) map[string]*Alert {
 			o["disk-"+key+":"+d.key()] = &Alert{Sev: sev, Text: d.dev + ": " + text, Detail: detail + " Serial " + d.serial + ".", Disk: d.dev}
 		}
 		if e := d.zr + d.zw + d.zc; e > 0 && !d.failed() {
-			add("zfs", "warn", count(e, "ZFS error", "ZFS errors"), fmt.Sprintf("Read %d, write %d, checksum %d. ZFS repaired what it could from the other copies. A loose cable is as likely as a bad disk.", d.zr, d.zw, d.zc))
+			add("zfs", "warn", count(e, "ZFS error", "ZFS errors"), fmt.Sprintf("Read %d, write %d, checksum %d. ZFS repaired what it could from the other copies. A loose cable is as likely as a bad disk. Once that is sorted out, open the disk and press c to start counting again.", d.zr, d.zw, d.zc))
 		}
 		h := d.h
 		if h == nil || d.missing {
@@ -415,7 +433,7 @@ func problems(n *NAS) map[string]*Alert {
 			s, _ := n.siblingLat(d)
 			add("slow", "warn", "much slower than its siblings", fmt.Sprintf("It answers in %.0f ms while the others take %.0f ms.", h.Lat, s))
 		}
-		if hot := map[bool]float64{true: 70, false: 52}[d.ssd]; h.Temp >= hot {
+		if h.Hot {
 			add("hot", "warn", fmt.Sprintf("is running at %.0f°C", h.Temp), "Check the fans and the airflow.")
 		}
 	}
@@ -498,14 +516,20 @@ func raise(n *NAS, fresh []*Alert) error {
 			logLine("alert %s: %s", a.Sev, a.Text)
 			all = append([]*Alert{a}, all...)
 		}
+		down := map[string]bool{} // one try each time, or a long list waits on every one
 		for _, a := range all {
 			var left []string
 			for _, to := range a.Todo {
 				if time.Since(a.At) > 48*time.Hour {
 					continue
 				}
+				if down[to] {
+					left = append(left, to)
+					continue
+				}
 				if err := send(to, d, n.host, a); err != nil {
 					logLine("could not send to %s: %s", to, err)
+					down[to] = true
 					left = append(left, to)
 				}
 			}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -14,7 +15,7 @@ const appName = "Platter"
 
 // version goes up with every check-in, and each one has a git tag. The last
 // number is for fixes, the middle one for features.
-const version = "0.3.0"
+const version = "0.4.0"
 
 const (
 	pPool = iota
@@ -54,6 +55,7 @@ type App struct {
 	toast   string
 	toastAt time.Time
 	quit    bool
+	leaving bool // quit as soon as the running change is done
 	started time.Time
 	quiet   bool // drawing a list whose box does not have the focus
 	low     bool // the terminal only has 256 colours
@@ -133,14 +135,34 @@ func (a *App) refresh() {
 	a.cmds = append(a.cmds, func() tea.Msg { return stateMsg{collect()} })
 }
 
+// working counts plans that are being carried out. The program does not end
+// before they do, or a change could stop half way.
+var working sync.WaitGroup
+
+// leave quits, or waits with that until the running change is done.
+func (a *App) leave() {
+	if a.busy == "" {
+		a.quit = true
+		return
+	}
+	a.leaving = true
+	a.say("Leaving as soon as this change is done")
+}
+
 // run carries out a plan in the background and then shows how it went.
 func (a *App) run(plan []Step, ok string, after func()) {
 	if a.busy != "" {
 		a.say("Still working on the last change")
 		return
 	}
+	if a.n.cfgErr != "" {
+		a.push(&Viewer{title: "Not while the settings file is damaged", lines: append(wrap("Saving now would replace it and lose every share, person and schedule in it. Repair or restore it first:", 80), "", a.n.cfgErr)})
+		return
+	}
 	a.busy = "Working"
 	a.cmds = append(a.cmds, func() tea.Msg {
+		working.Add(1)
+		defer working.Done()
 		err := runPlan(plan)
 		return doneMsg{collect(), err, ok, after}
 	})
@@ -149,6 +171,10 @@ func (a *App) run(plan []Step, ok string, after func()) {
 func (a *App) finish(m doneMsg) {
 	a.busy = ""
 	a.take(m.n)
+	if a.leaving && m.err == nil {
+		a.quit = true
+	}
+	a.leaving = false
 	if m.err == nil {
 		if m.after != nil {
 			m.after()
@@ -311,7 +337,7 @@ func (a *App) View() tea.View {
 
 func (a *App) press(k, text string) {
 	if k == "ctrl+c" {
-		a.quit = true
+		a.leave()
 		return
 	}
 	if len(a.over) > 0 {
@@ -334,7 +360,7 @@ func (a *App) press(k, text string) {
 		a.push(a.help())
 		return
 	case "q":
-		a.quit = true
+		a.leave()
 		return
 	case "w":
 		a.push(a.showWork())

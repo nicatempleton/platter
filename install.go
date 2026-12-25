@@ -235,6 +235,18 @@ func boot() error {
 	if err != nil {
 		return err
 	}
+	if exists(halfWay) {
+		// Where things are mounted matters for these files, so this comes last.
+		defer func() {
+			n := collect()
+			if n.cfgErr != "" {
+				return
+			}
+			if err := runPlan(finish(n.cfg)); err != nil {
+				logLine("boot: %s", err)
+			}
+		}()
+	}
 	missing := func() (o []string) {
 		n := &NAS{}
 		if e := n.readPools(loadHealth()); e != nil {

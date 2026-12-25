@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"sort"
 	"strings"
 )
@@ -22,6 +23,7 @@ type Config struct {
 	Deliver Delivery             `json:"alerts"`
 
 	mounts map[string]string // where ZFS has mounted things, not saved
+	disk   string            // the file as it was read, so nobody saves over a newer one
 }
 
 type Person struct {
@@ -57,9 +59,12 @@ type Delivery struct {
 
 func loadConfig() (*Config, error) {
 	c := &Config{}
-	err := loadJSON(cfgPath, c)
+	b, err := os.ReadFile(cfgPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = nil
+	} else if err == nil {
+		c.disk = string(b)
+		err = json.Unmarshal(b, c)
 	}
 	if c.Shares == nil {
 		c.Shares = map[string]*ShareCfg{}
@@ -80,6 +85,16 @@ func (c *Config) iscsiOn(pool string) bool {
 	return false
 }
 
+func (c *Config) dropPool(name string) {
+	var keep []string
+	for _, x := range c.Pools {
+		if x != name {
+			keep = append(keep, x)
+		}
+	}
+	c.Pools = keep
+}
+
 func (c *Config) clone() *Config {
 	b, _ := json.Marshal(c)
 	o := &Config{}
@@ -87,13 +102,15 @@ func (c *Config) clone() *Config {
 	if o.Shares == nil {
 		o.Shares = map[string]*ShareCfg{}
 	}
-	o.mounts = c.mounts
+	o.mounts, o.disk = c.mounts, c.disk
 	return o
 }
 
 func (c *Config) save() Step {
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return file(cfgPath, string(b)+"\n", 0600)
+	s := file(cfgPath, string(b)+"\n", 0600)
+	s.was = &c.disk
+	return s
 }
 
 func (c *Config) paths() []string {

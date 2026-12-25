@@ -109,6 +109,9 @@ func (a Area) at(x, y int) *cell {
 }
 
 func (a Area) put(x, y int, r rune, fg Color, bold bool) {
+	if r < ' ' || r == 0x7f {
+		r = ' ' // a log cut short by a power cut has these, and a terminal would act on them
+	}
 	if k := a.at(x, y); k != nil {
 		k.r, k.fg, k.bold = r, fg, bold
 	}

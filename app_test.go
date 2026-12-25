@@ -84,7 +84,7 @@ func TestNamelessClient(t *testing.T) {
 // Nothing it decides to do is carried out.
 func TestMonkey(t *testing.T) {
 	keys := []string{"1", "2", "3", "4", "5", "6", "tab", "shift+tab", "up", "down", "left", "right", "enter", "enter", "esc", "space",
-		"backspace", "a", "d", "e", "h", "l", "n", "p", "r", "s", "t", "w", "?", "x", "x"}
+		"backspace", "a", "c", "d", "e", "h", "l", "n", "p", "r", "s", "t", "w", "?", "x", "x"}
 	plans := 0
 	for seed := int64(0); seed < 40; seed++ {
 		rng := rand.New(rand.NewSource(seed))
@@ -318,5 +318,91 @@ func TestSpareWhileFilling(t *testing.T) {
 	p := &Pool{job: &Job{kind: "resilver"}, vdevs: []*Vdev{{name: "mirror-0", kind: "mirror", disks: []*Disk{&ok, &ok, &ok}}}}
 	if p.spare() != 1 {
 		t.Error("a resilver that has just begun counts as done")
+	}
+}
+
+// A year of hourly runs, with a clock that jumps, on both changes of summer time.
+func TestSnapshotYear(t *testing.T) {
+	zone, err := time.LoadLocation("America/Denver")
+	if err != nil {
+		t.Skip(err)
+	}
+	c := &ShareCfg{}
+	c.defaults()
+	var have []Snap // newest first
+	add := func(kind string, at time.Time) {
+		for _, s := range have {
+			if s.name == snapName(kind, at) {
+				return // ZFS says it already exists
+			}
+		}
+		have = append([]Snap{{name: snapName(kind, at), kind: kind, at: at}}, have...)
+	}
+	by := func(kind string) (o []Snap) {
+		for _, s := range have {
+			if s.kind == kind {
+				o = append(o, s)
+			}
+		}
+		return
+	}
+	run := func(now time.Time) {
+		for _, k := range due(c, have, now) {
+			add(k, now)
+		}
+		gone := map[string]bool{}
+		for _, x := range extra(c, have) {
+			gone[x] = true
+		}
+		var keep []Snap
+		for _, s := range have {
+			if !gone[s.name] {
+				keep = append(keep, s)
+			}
+		}
+		have = keep
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 20, 0, zone)
+	hand := now.Add(time.Minute)
+	add("manual", hand)
+	for h := 0; h < 365*24; h++ {
+		if h%1000 != 999 { // it was off now and then
+			run(now)
+		}
+		now = now.Add(time.Hour)
+	}
+	last := now.Add(-time.Hour)
+	for kind, w := range map[string]struct {
+		n    int
+		back time.Duration // how old the oldest should at least be
+	}{"hourly": {24, 22 * time.Hour}, "daily": {14, 12 * 24 * time.Hour}, "weekly": {8, 48 * 24 * time.Hour}, "monthly": {6, 145 * 24 * time.Hour}} {
+		l := by(kind)
+		if len(l) != w.n || last.Sub(l[len(l)-1].at) < w.back || last.Sub(l[0].at) > w.back+31*24*time.Hour {
+			t.Errorf("%s: %d kept, from %s to %s", kind, len(l), l[len(l)-1].at, l[0].at)
+		}
+		for i := 1; i < len(l); i++ {
+			if gap := l[i-1].at.Sub(l[i].at); kind == "daily" && gap > 26*time.Hour || kind == "weekly" && (gap < 6*24*time.Hour || gap > 8*24*time.Hour) {
+				t.Errorf("%s: gap of %s before %s", kind, gap, l[i-1].at)
+			}
+		}
+	}
+	if len(by("manual")) != 1 {
+		t.Error("the one made by hand is gone")
+	}
+
+	// The clock was three years ahead for one run. Snapshots go on after that.
+	run(now.AddDate(3, 0, 0))
+	for i := 0; i < 30; i++ {
+		run(now)
+		now = now.Add(time.Hour)
+	}
+	fresh := 0
+	for _, s := range by("hourly") {
+		if d := now.Sub(s.at); d > 0 && d < 30*time.Hour {
+			fresh++
+		}
+	}
+	if fresh < 20 {
+		t.Errorf("only %d hourly snapshots after the clock was wrong", fresh)
 	}
 }

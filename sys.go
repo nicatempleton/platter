@@ -29,13 +29,16 @@ type Step struct {
 	path  string // write a file instead of running something
 	data  string
 	mode  os.FileMode
+	was   *string // what has to be in the file before the plan starts
 	fn    func() error
 	note  string // how a fn is described
 	soft  bool   // carry on if it fails
+	slow  bool   // goes through every file, which can take many hours
 }
 
-func cmd(argv ...string) Step { return Step{argv: argv} }
-func try(argv ...string) Step { return Step{argv: argv, soft: true} }
+func cmd(argv ...string) Step  { return Step{argv: argv} }
+func try(argv ...string) Step  { return Step{argv: argv, soft: true} }
+func slow(argv ...string) Step { return Step{argv: argv, slow: true} }
 func file(path, data string, mode os.FileMode) Step {
 	return Step{path: path, data: data, mode: mode}
 }
@@ -73,13 +76,26 @@ func runCmd(limit time.Duration, stdin string, argv []string) ([]byte, error) {
 	defer stop()
 	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	c.WaitDelay = 2 * time.Second
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // so a dropped connection does not take it along
 	c.Env = append(os.Environ(), "LC_ALL=C.UTF-8", "DEBIAN_FRONTEND=noninteractive")
 	if stdin != "" {
 		c.Stdin = strings.NewReader(stdin)
 	}
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
-	err := c.Run()
+	if err := c.Start(); err != nil {
+		return nil, err
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- c.Wait() }()
+	var err error
+	select {
+	case err = <-ended:
+	case <-time.After(limit + 5*time.Second):
+		// Stuck inside the kernel, where not even a kill gets through. That
+		// happens when a pool has lost its disks.
+		return nil, fmt.Errorf("%s does not answer", argv[0])
+	}
 	if ctx.Err() != nil {
 		err = fmt.Errorf("gave up after %s", limit)
 	}
@@ -126,6 +142,16 @@ var runPlan = func(plan []Step) error {
 		}
 		defer unlock()
 	}
+	for _, s := range plan {
+		if s.was != nil && readRaw(s.path) != *s.was {
+			return errors.New("Somebody else changed the settings since this was put together, so nothing was done. Have a look at how it is now and try again.")
+		}
+	}
+	return runSteps(plan)
+}
+
+// runSteps carries a plan out without waiting for anybody else.
+func runSteps(plan []Step) error {
 	for i, s := range plan {
 		var err error
 		switch {
@@ -134,7 +160,11 @@ var runPlan = func(plan []Step) error {
 		case s.path != "":
 			err = writeFile(s.path, []byte(s.data), s.mode)
 		default:
-			_, err = runCmd(20*time.Minute, s.stdin, s.argv)
+			limit := 20 * time.Minute
+			if s.slow {
+				limit = 48 * time.Hour
+			}
+			_, err = runCmd(limit, s.stdin, s.argv)
 		}
 		if err != nil {
 			if s.soft {
@@ -175,7 +205,14 @@ func writeFile(path string, data []byte, mode os.FileMode) error {
 		os.Remove(t)
 		return err
 	}
-	return os.Rename(t, path)
+	if err := os.Rename(t, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync() // or the new name may not be on the disk yet
+		d.Close()
+	}
+	return nil
 }
 
 // lock keeps two copies of Platter, or the app and a timer, apart.

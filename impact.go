@@ -113,13 +113,7 @@ func hasBlock(shares []*Share) bool {
 
 func destroyPlan(c *Config, p *Pool, on []*Share) []Step {
 	plan := unshare(c, on)
-	var keep []string
-	for _, x := range c.Pools {
-		if x != p.name {
-			keep = append(keep, x)
-		}
-	}
-	c.Pools = keep
+	c.dropPool(p.name)
 	plan = append(plan, try("systemctl", "disable", "--now", "zfs-scrub-monthly@"+p.name+".timer"),
 		cmd("zpool", "destroy", "-f", p.name), c.save())
 	for _, d := range p.members() {

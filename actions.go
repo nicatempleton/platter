@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,6 +60,8 @@ func (a *App) fullKey(k string) {
 			a.scrub(p)
 		case "a":
 			a.growPool(p)
+		case "c":
+			a.clearErrors(p, "")
 		case "x":
 			a.destroyPool(p)
 		}
@@ -72,6 +75,12 @@ func (a *App) fullKey(k string) {
 			a.testDisk(d)
 		case "l":
 			a.light(d)
+		case "c":
+			if p := n.pool(d.pool); p != nil && d.zr+d.zw+d.zc > 0 {
+				a.clearErrors(p, d.guid)
+			} else {
+				a.say("ZFS has counted no errors on %s", d.dev)
+			}
 		case "r":
 			a.replace(d)
 		case "x":
@@ -147,6 +156,12 @@ func (a *App) snapNow(s *Share) {
 	if s.missing {
 		a.say("%s is not here", s.name)
 		return
+	}
+	for _, x := range a.n.snaps[s.path] {
+		if x.name == snapName("manual", nowFn()) {
+			a.say("There is one from this very minute already")
+			return
+		}
 	}
 	a.run([]Step{do("zfs snapshot "+s.path+"@manual-...", func() error {
 		_, err := read("zfs", "snapshot", s.path+"@"+snapName("manual", nowFn()))
@@ -294,6 +309,28 @@ func (a *App) scrub(p *Pool) {
 		return
 	}
 	a.run([]Step{cmd("zpool", "scrub", p.name)}, "Scrub started on "+p.name, nil)
+}
+
+// clearErrors sets the error counts back to zero, and wakes up a pool that ZFS
+// paused because its disks were gone.
+func (a *App) clearErrors(p *Pool, disk string) {
+	bad := p.state == "SUSPENDED"
+	for _, d := range p.members() {
+		bad = bad || d.zr+d.zw+d.zc > 0
+	}
+	if !bad {
+		a.say("ZFS has counted no errors on %s", p.name)
+		return
+	}
+	argv := []string{"zpool", "clear", p.name}
+	if disk != "" {
+		argv = append(argv, disk)
+	}
+	ok := "Error counts are back to zero"
+	if p.state == "SUSPENDED" {
+		ok = p.name + " was told to go on"
+	}
+	a.run([]Step{do(strings.Join(argv, " "), func() error { _, err := read(argv...); return err })}, ok, nil)
 }
 
 func (a *App) unused() (ds []*Disk, labels []string) {
@@ -641,10 +678,51 @@ func importable(out string) (o []found) {
 	return
 }
 
+// systemDir says if a path belongs to the server itself.
+func systemDir(path string) bool {
+	path = filepath.Clean(path)
+	top, rest, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	switch top {
+	case "", "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libx32", "proc", "root", "run", "sbin", "sys", "tmp", "usr", "var":
+		return true
+	case "mnt", "media", "opt", "srv":
+		return rest == ""
+	}
+	return false
+}
+
+// checkMounts looks where a pool that was just imported wants its folders. One
+// that held an operating system would cover /home or /var of this server.
+func checkMounts(pool string) Step {
+	return do("check that its folders do not cover this server's own", func() error {
+		out, err := read("zfs", "list", "-Hp", "-r", "-t", "filesystem", "-o", "name,mountpoint,canmount", pool)
+		for _, l := range strings.Split(string(out), "\n") {
+			if f := strings.Split(l, "\t"); len(f) == 3 && f[2] == "on" && strings.HasPrefix(f[1], "/") && systemDir(f[1]) {
+				err = fmt.Errorf("%s wants to be at %s, on top of this server's own files. If you know what is in it, give it another place with zfs set mountpoint. The pool was let go again", f[0], f[1])
+				break
+			}
+		}
+		if err != nil {
+			read("zpool", "export", pool)
+		}
+		return err
+	})
+}
+
 func (a *App) importPool() {
 	out, err := read("zpool", "import", "-d", "/dev/disk/by-id")
 	ps := importable(string(out))
-	if len(ps) == 0 {
+	var gone []string
+	for _, l := range a.n.lost {
+		here := false
+		for _, p := range ps {
+			here = here || p.name == l
+		}
+		if !here {
+			gone = append(gone, l)
+		}
+	}
+	if len(ps)+len(gone) == 0 {
 		if err != nil && !strings.Contains(err.Error(), "no pools available") {
 			a.say("%s", oneLine(err.Error()))
 			return
@@ -656,15 +734,26 @@ func (a *App) importPool() {
 	for _, p := range ps {
 		l = append(l, fmt.Sprintf("%-12s %-9s id %s", p.name, p.state, p.id))
 	}
+	for _, g := range gone {
+		l = append(l, "forget "+g+", its disks will not come back")
+	}
 	a.push(&Form{title: "Import a pool", button: "continue",
 		fields: []*Field{{label: "Pool", kind: kList, opts: l}},
 		note: func(f *Form) string {
+			if f.get("Pool").sel >= len(ps) {
+				return "Platter stops waiting for it and drops the shares it had. The disks are not here, so nothing on them changes."
+			}
 			if s := ps[f.get("Pool").sel].note; s != "" {
 				return s
 			}
 			return "It keeps its data, folders and snapshots. Nothing in it is shared until you say so."
 		},
 		submit: func(f *Form) string {
+			if i := f.get("Pool").sel - len(ps); i >= 0 {
+				a.pop()
+				a.forgetPool(gone[i])
+				return ""
+			}
 			p := ps[f.get("Pool").sel]
 			if a.n.pool(p.name) != nil {
 				return "There is already a pool called " + p.name
@@ -672,14 +761,15 @@ func (a *App) importPool() {
 			if !safePath.MatchString(p.name) {
 				return "Platter cannot use that name"
 			}
-			argv := []string{"zpool", "import", "-d", "/dev/disk/by-id"}
+			argv := []string{"zpool", "import", "-N", "-d", "/dev/disk/by-id"}
 			text := []string{"Its data stays as it is."}
 			forced := strings.Contains(p.note, "last accessed by another system")
 			if forced {
 				argv = append(argv, "-f")
 				text = append(text, "It was last used by another machine. If that machine still has it open, using it from both will destroy it. Make sure it is off or has let go of the pool.")
 			}
-			plan := append([]Step{cmd(append(argv, p.id)...)}, adopt(a.n.cfg.clone(), p.name)...)
+			plan := []Step{cmd(append(argv, p.id)...), checkMounts(p.name), cmd("zfs", "mount", "-R", p.name)}
+			plan = append(plan, adopt(a.n.cfg.clone(), p.name)...)
 			need := ""
 			if forced {
 				need = p.name
@@ -689,6 +779,24 @@ func (a *App) importPool() {
 				yes: func() { a.run(plan, p.name+" is in", nil) }})
 			return ""
 		}})
+}
+
+// forgetPool drops the settings of a pool that is not coming back.
+func (a *App) forgetPool(name string) {
+	c := a.n.cfg.clone()
+	c.dropPool(name)
+	on := a.n.onPool(name)
+	plan := append(unshare(c, on), try("systemctl", "disable", "--now", "zfs-scrub-monthly@"+name+".timer"))
+	var text []string
+	if len(on) > 0 {
+		var l []string
+		for _, s := range on {
+			l = append(l, s.name)
+		}
+		text = append(text, "Forgets the settings of "+strings.Join(l, ", ")+": who could use them and how many snapshots to keep.")
+	}
+	a.push(&Confirm{title: "Forget " + name + "?", danger: true, need: name, text: append(text, "No disk is touched."), cmds: show(plan),
+		yes: func() { a.run(plan, name+" is forgotten", nil) }})
 }
 
 // ---- Disks ----
@@ -891,7 +999,8 @@ func (a *App) newShare() {
 		&Field{label: "Allowed", kind: kText, show: block, hint: "The initiator name of the machine that will use it."},
 	)
 	a.push(&Form{title: "New share", button: "continue", fields: fs, submit: func(f *Form) string {
-		s := &ShareCfg{Name: f.get("Name").text, Hourly: 24, Daily: 14, Weekly: 8, Monthly: 6}
+		s := &ShareCfg{Name: f.get("Name").text}
+		s.defaults()
 		pool := n.pool(pools[f.get("Pool").sel])
 		path := pool.name + "/" + s.Name
 		if e := a.shareName(s.Name); e != "" {
@@ -935,7 +1044,7 @@ func (a *App) newShare() {
 			plan = append(plan, publish(c)...)
 		}
 		a.pop()
-		a.push(&Confirm{title: "Create " + s.Name + "?", text: []string{"Snapshots are on by default: 24 hourly, 14 daily, 8 weekly and 6 monthly."}, cmds: show(plan),
+		a.push(&Confirm{title: "Create " + s.Name + "?", text: []string{"Snapshots are on by default: " + defaultsText + "."}, cmds: show(plan),
 			yes: func() {
 				a.run(plan, s.Name+" is live", func() {
 					for i, x := range a.n.shares {
@@ -997,12 +1106,23 @@ func (a *App) editShare(s *Share) {
 		a.say("Platter cannot share a folder with that name")
 		return
 	}
+	if !s.block && (!s.mounted || !strings.HasPrefix(s.mount, "/") || systemDir(s.mount) || !safePath.MatchString(s.mount[1:])) {
+		if s.mounted {
+			a.say("Platter cannot share a folder at %s", s.mount)
+		} else {
+			a.say("%s is not mounted, so there is nothing to share", s.name)
+		}
+		return
+	}
 	o := s.c()
 	if o.Access == nil {
 		o.Access = map[string]int{}
 	}
 	// Folders that came in with a pool can have names Platter would not pick.
+	fresh := ""
 	if s.cfg == nil {
+		o.defaults()
+		fresh = "Snapshots of it start now: " + defaultsText + "."
 		o.Name = strings.Trim(regexp.MustCompile(`[^a-z0-9-]+`).ReplaceAllString(strings.ToLower(s.name), "-"), "-")
 		if !goodName.MatchString(o.Name) {
 			o.Name = "share-" + o.Name
@@ -1047,7 +1167,7 @@ func (a *App) editShare(s *Share) {
 			c := n.cfg.clone()
 			c.Shares[s.path] = &o
 			a.pop()
-			a.confirmSave(o.Name, "", append(plan, c.save()))
+			a.confirmSave(o.Name, append(plan, c.save()), fresh)
 			return ""
 		}})
 		return
@@ -1064,7 +1184,15 @@ func (a *App) editShare(s *Share) {
 		var plan []Step
 		text := ""
 		if (o.SMB || o.NFS) && !o.KeepPerms && !ownedByUs(s.mount) {
-			plan = append(plan, cmd("chown", "-R", owner+":"+owner, s.mount), cmd("chmod", "-R", "u+rwX", s.mount))
+			// Folders from TrueNAS can have Windows style permissions that refuse chmod.
+			if out, err := read("zfs", "list", "-H", "-r", "-t", "filesystem", "-o", "name,aclmode", s.path); err == nil {
+				for _, l := range strings.Split(string(out), "\n") {
+					if f := strings.Split(l, "\t"); len(f) == 2 && f[1] != "discard" {
+						plan = append(plan, cmd("zfs", "set", "aclmode=discard", f[0]))
+					}
+				}
+			}
+			plan = append(plan, slow("chown", "-R", owner+":"+owner, s.mount), slow("chmod", "-R", "u+rwX", s.mount))
 			text = "The files in here belong to other accounts, so they are handed to Platter first. That forgets who owned them. To keep the owners, use NFS with Linux perms on."
 		}
 		plan = append(plan, publish(c)...)
@@ -1072,7 +1200,7 @@ func (a *App) editShare(s *Share) {
 			plan = append(plan, try("smbcontrol", "smbd", "close-share", o.Name)) // so lost access takes effect now
 		}
 		a.pop()
-		a.confirmSave(o.Name, text, plan)
+		a.confirmSave(o.Name, plan, text, fresh)
 		return ""
 	}})
 }
@@ -1082,10 +1210,12 @@ func ownedByUs(path string) bool {
 	return ownerOf(path) == uid
 }
 
-func (a *App) confirmSave(name, text string, plan []Step) {
+func (a *App) confirmSave(name string, plan []Step, text ...string) {
 	c := &Confirm{title: "Save " + name + "?", cmds: show(plan), yes: func() { a.run(plan, name+" saved", nil) }}
-	if text != "" {
-		c.text = []string{text}
+	for _, t := range text {
+		if t != "" {
+			c.text = append(c.text, t)
+		}
 	}
 	a.push(c)
 }
@@ -1133,6 +1263,9 @@ func (a *App) deleteShare(s *Share) {
 		if s.block {
 			stop = ""
 		}
+		if c := n.nested[s.path]; c > 0 {
+			stop = " It has " + count(c, "more ZFS folder", "more ZFS folders") + " inside, with snapshots of their own. They go too." + stop
+		}
 		a.push(&Confirm{title: "Delete " + s.name + " and everything in it?", danger: true, need: s.name,
 			text: []string{fmt.Sprintf("Removes %s of data and %s. There is no undo.", size(s.used), count(len(n.snaps[s.path]), "snapshot", "snapshots")) + stop},
 			cmds: show(plan), yes: func() { a.run(plan, s.name+" is gone", nil) }})
@@ -1179,6 +1312,8 @@ func (a *App) peopleMenu() {
 					if id, _ := strconv.Atoi(u.Uid); id < 1000 || id >= 60000 {
 						return "This server uses that name itself"
 					}
+				} else if _, err := user.LookupGroup(name); err == nil {
+					return "This server uses that name itself"
 				}
 				if !plainText.MatchString(pass) {
 					return "They need a password"
@@ -1267,7 +1402,7 @@ func (a *App) system() *Form {
 		from = 1
 	}
 	fixed := func(f *Form) bool { return f.get("Network").sel == 0 }
-	can := netSupported()
+	can := netSupported() && oneCard(n.iface)
 	yes := func(*Form) bool { return can }
 	return &Form{title: "This server", button: "continue", fields: []*Field{
 		{label: "Name", kind: kText, text: n.host},
@@ -1277,6 +1412,9 @@ func (a *App) system() *Form {
 		{label: "DNS", kind: kText, text: n.net4.DNS, show: func(f *Form) bool { return can && fixed(f) }},
 	}, note: func(*Form) string {
 		if !can {
+			if netSupported() {
+				return "This server has more than one network connection, or a bridge or a bond. Platter would lose part of that, so change it by hand in " + netplanDir + "."
+			}
 			return "This server does not use netplan, so Platter cannot change its network yet."
 		}
 		return "Network changes undo themselves unless you confirm them, so a typo can't lock you out."
@@ -1326,7 +1464,7 @@ func (a *App) menu() *Menu {
 		{"Alerts", "going to " + a.deliveryText(), func() { a.push(a.deliveryForm()) }},
 		{"This server", "name and network", func() { a.push(a.system()) }},
 		{"What Platter has run", "every change it made, newest last", a.showLog},
-		{"Quit to shell", "", func() { a.quit = true }},
+		{"Quit to shell", "", a.leave},
 	}}
 }
 

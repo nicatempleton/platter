@@ -39,6 +39,7 @@ const (
 type Pending struct {
 	Old, New Net
 	Until    time.Time
+	Iface    string
 }
 
 func readNet() (iface string, v Net) {
@@ -125,15 +126,45 @@ func netplan(iface, mac string, v Net) string {
 
 func netSupported() bool { return len(glob(netplanDir+"/*.yaml")) > 0 }
 
+// oneCard says if the network is one plain card. Anything more would lose its
+// settings, because Platter writes the whole network file itself.
+func oneCard(iface string) bool {
+	out, err := read("ip", "-j", "addr", "show", "scope", "global")
+	var l []struct {
+		Name string `json:"ifname"`
+	}
+	if err != nil || json.Unmarshal(out, &l) != nil {
+		return false
+	}
+	for _, x := range l {
+		if x.Name != "" && x.Name != iface && exists("/sys/class/net/"+x.Name) {
+			return false
+		}
+	}
+	return exists("/sys/class/net/" + iface + "/device")
+}
+
 // changeNetPlan starts the undo timer before it touches anything, so even a
 // crash half way through ends with the old network back.
 func changeNetPlan(iface string, old, v Net) []Step {
 	plan := []Step{
 		try("systemctl", "stop", undoUnit+".timer"),
 		cmd("rm", "-rf", netBackup),
-		cmd("cp", "-a", netplanDir, netBackup),
+		// Written through to the disk, because a power cut a moment later needs it.
+		do("copy "+netplanDir+" to "+netBackup, func() error {
+			for _, f := range glob(netplanDir + "/*.yaml") {
+				b, err := os.ReadFile(f)
+				if err == nil {
+					err = writeFile(netBackup+"/"+filepath.Base(f), b, 0600)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}),
 		do("remember the change until it is confirmed", func() error {
-			return saveJSON(netPending, Pending{old, v, time.Now().Add(netWait)}, 0600)
+			return saveJSON(netPending, Pending{old, v, time.Now().Add(netWait), iface}, 0600)
 		}),
 		cmd("systemd-run", "--unit="+undoUnit, "--on-active=60", "--timer-property=AccuracySec=1s", binPath, "net-undo"),
 	}
@@ -166,11 +197,27 @@ func stopCloudInit() Step {
 func undoNetPlan() []Step {
 	return []Step{
 		do("put "+netplanDir+" back from "+netBackup, func() error {
-			if len(glob(netBackup+"/*.yaml")) == 0 {
-				return fmt.Errorf("the saved network settings are gone")
-			}
 			old := map[string]bool{}
+			bad := len(glob(netBackup+"/*.yaml")) == 0
 			for _, f := range glob(netBackup + "/*.yaml") {
+				bad = bad || !strings.Contains(readRaw(f), "network:")
+			}
+			if bad {
+				// The copy did not survive, but what was in use is known as well.
+				p := pending()
+				if p == nil || p.Iface == "" || checkNet(p.Old) != "" {
+					return fmt.Errorf("the saved network settings are gone")
+				}
+				y := netplan(p.Iface, readStr("/sys/class/net/"+p.Iface+"/address"), p.Old)
+				if err := writeFile(ourNetplan, []byte(y), 0600); err != nil {
+					return err
+				}
+				old[filepath.Base(ourNetplan)] = true
+			}
+			for _, f := range glob(netBackup + "/*.yaml") {
+				if bad {
+					break
+				}
 				b, err := os.ReadFile(f)
 				if err != nil {
 					return err

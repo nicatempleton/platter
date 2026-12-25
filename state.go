@@ -246,6 +246,11 @@ type Share struct {
 }
 
 // c never returns nil, so the screens can read settings without checking.
+// defaults turns on the usual snapshots for something Platter starts to look after.
+func (c *ShareCfg) defaults() { c.Hourly, c.Daily, c.Weekly, c.Monthly = 24, 14, 8, 6 }
+
+const defaultsText = "24 hourly, 14 daily, 8 weekly and 6 monthly"
+
 func (s *Share) c() ShareCfg {
 	if s.cfg == nil {
 		return ShareCfg{Name: s.name}
@@ -300,6 +305,9 @@ type NAS struct {
 	lost   []string        // expected pools that are not here
 	drift  []string        // files that no longer match what Platter wrote
 	err    string          // trouble reading the system
+	blind  string          // why the pools could not be read, which is not the same as having none
+	nested map[string]int  // ZFS folders inside the ones shown, by the one shown
+	opened map[string]bool // snapshots that something was opened from
 	checks time.Time       // last health check
 }
 

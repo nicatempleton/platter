@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"syscall"
 
 	tea "charm.land/bubbletea/v2"
@@ -76,7 +77,14 @@ func main() {
 	if *full {
 		opts = append(opts, tea.WithColorProfile(colorprofile.TrueColor))
 	}
-	if _, err := tea.NewProgram(a, opts...).Run(); err != nil {
+	// When the connection drops the screen goes, but a change that is running is finished first.
+	p := tea.NewProgram(a, opts...)
+	gone := make(chan os.Signal, 1)
+	signal.Notify(gone, syscall.SIGHUP)
+	go func() { <-gone; p.Kill() }()
+	_, err := p.Run()
+	working.Wait()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

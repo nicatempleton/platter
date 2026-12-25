@@ -10,6 +10,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -899,6 +900,497 @@ func TestRigPairs(t *testing.T) {
 		r.keys("x", "enter", "'tank", "enter")
 		r.clean()
 	})
+}
+
+// TestRigMove takes in a pool that lived in another NAS, and goes through what
+// can go wrong around settings. TRUENAS names a file made with `zfs send -p` of a
+// TrueNAS folder with Windows style permissions; without it that part is skipped.
+func TestRigMove(t *testing.T) {
+	r := setup(t)
+	if len(r.a.n.pools) > 0 {
+		t.Fatal("start without pools")
+	}
+	step := func(name string, f func(r *rig, t *testing.T)) {
+		if !t.Run(name, func(t *testing.T) { r.T = t; f(r, t) }) {
+			t.Fatalf("stopped at %s\n%s", name, r.screen())
+		}
+	}
+	addNic := func() {
+		r.home("4")
+		r.keys("p", "enter", "'nic", "tab", "'pw", "enter")
+		r.clean()
+	}
+	troubled := func(want string) {
+		r.Helper()
+		if s := strings.Join(strings.Fields(r.screen()), " "); len(r.a.over) == 0 || !strings.Contains(s, want) {
+			r.Fatalf("no %q in\n%s", want, r.screen())
+		}
+		r.a.over = nil
+	}
+	smb := "smbclient //127.0.0.1/%s -U nic%%pw -c '%s'"
+
+	step("a pool from elsewhere", func(r *rig, t *testing.T) {
+		a, b := r.bySerial("RIG0001").id, r.bySerial("RIG0002").id
+		r.sh("zpool create -o compatibility=openzfs-2.1-linux nas mirror %s %s", a, b)
+		r.sh("zfs create nas/media && zfs create nas/media/inner && zfs create -o mountpoint=legacy nas/old && zfs create -s -V 1G nas/vm")
+		r.sh("zfs create -o canmount=noauto -o mountpoint=/ nas/ROOT && zfs create -o canmount=off -o mountpoint=/var nas/var")
+		r.sh("echo one > '/nas/media/My File.txt' && echo two > /nas/media/inner/f && chown -R 3000:3000 /nas/media && chmod 600 /nas/media/inner/f")
+		r.sh("zfs snapshot -r nas@auto-2026-12-01_00-00")
+		if f := os.Getenv("TRUENAS"); f != "" {
+			r.sh("zfs receive nas/win < %s && echo hidden > /home/admin/keep", f)
+		}
+		r.sh("zfs create -o canmount=noauto -o mountpoint=/home nas/home && zfs set canmount=on nas/home 2>&1; umount /home 2>/dev/null; zpool export nas; ls /home/admin >/dev/null")
+	})
+
+	step("refuses to cover this server's folders", func(r *rig, t *testing.T) {
+		r.home("1")
+		r.keys("i", "enter", "enter")
+		troubled("wants to be at /home")
+		r.sh("ls /home/admin/src > /dev/null")
+		if r.a.n.pool("nas") != nil || len(r.a.n.cfg.Pools) != 0 {
+			t.Fatal("kept it")
+		}
+		r.sh("zpool import -N nas && zfs destroy -r nas/home && zpool export nas")
+	})
+
+	step("import", func(r *rig, t *testing.T) {
+		r.home("1")
+		r.keys("i", "enter", "enter")
+		r.clean()
+		if r.a.n.pool("nas") == nil {
+			t.Fatal("not here")
+		}
+		r.sh("grep one '/nas/media/My File.txt' && grep two /nas/media/inner/f && ! mountpoint -q /var")
+		addNic()
+	})
+
+	step("share its folders", func(r *rig, t *testing.T) {
+		names := []string{"media"}
+		if os.Getenv("TRUENAS") != "" {
+			names = append(names, "win")
+		}
+		for _, n := range names {
+			r.home("4")
+			r.sel(pShares, n)
+			r.keys("e")
+			r.form().get("SMB").on[0] = true
+			r.form().get("nic").sel = accWrite
+			r.keys("enter", "enter")
+			r.clean()
+			r.sh("echo new > /tmp/new && "+smb, n, "put /tmp/new new.txt; mkdir d; cd d; put /tmp/new x; rename x y; cd ..; ls")
+		}
+		r.sh(smb, "media", "get \"My File.txt\" /tmp/g1; get inner/f /tmp/g2; rm \"My File.txt\"")
+		r.sh("grep one /tmp/g1 && grep two /tmp/g2")
+		if len(names) > 1 {
+			r.sh(smb, "win", "cd \"some folder\"; get \"A FILE.TXT\" /tmp/g3; put /tmp/new \"a file.txt\"; put /tmp/new z; mkdir q; del z")
+			r.sh("grep hello /tmp/g3 && grep new '/nas/win/Some Folder/a file.txt'")
+		}
+		r.home("4")
+		r.sel(pShares, "old")
+		r.keys("e")
+		if len(r.a.over) > 0 || !strings.Contains(r.a.toast, "not mounted") {
+			t.Fatal("offered to share a folder that is not mounted")
+		}
+		r.sel(pShares, "ROOT")
+		r.keys("e")
+		if len(r.a.over) > 0 {
+			t.Fatal("offered to share /")
+		}
+	})
+
+	step("the folders inside are mentioned", func(r *rig, t *testing.T) {
+		r.home("4")
+		r.sel(pShares, "media")
+		r.keys("d")
+		if _, ok := r.a.over[0].(*Impact); ok {
+			r.keys("enter")
+		}
+		if s := r.screen(); !strings.Contains(s, "1 more ZFS folder") {
+			t.Fatal(s)
+		}
+		r.keys("esc")
+	})
+
+	step("an open copy does not stop the clearing out", func(r *rig, t *testing.T) {
+		r.sh("for i in 0 1 2 3 4 5 6 7 8 9; do zfs snapshot nas/media@weekly-2026010$i-0000; sleep 1; done; zfs clone nas/media@weekly-20260100-0000 nas/copy")
+		if err := takeSnapshots(); err != nil {
+			t.Fatal(err)
+		}
+		o := r.sh("zfs list -H -t snapshot -o name nas/media")
+		if strings.Contains(o, "weekly-20260101") || !strings.Contains(o, "weekly-20260100") || strings.Count(o, "weekly-") != 9 || !strings.Contains(o, "auto-2026") {
+			t.Fatal(o)
+		}
+		r.sh("zfs destroy nas/copy")
+		takeSnapshots()
+		if o := r.sh("zfs list -H -t snapshot -o name nas/media"); strings.Count(o, "weekly-") != 8 {
+			t.Fatal(o)
+		}
+	})
+
+	step("two people at once", func(r *rig, t *testing.T) {
+		b := &rig{t, newApp(collect())}
+		b.a.w, b.a.h = 130, 44
+		r.home("5")
+		r.sel(pSnaps, "media")
+		r.keys("e")
+		r.form().get("Hourly").text = "3"
+		b.home("4")
+		b.keys("p", "down", "enter", "'kid", "tab", "'pw2", "enter")
+		b.clean()
+		r.keys("enter")
+		troubled("Somebody else changed the settings")
+		if r.refresh(); !r.a.n.cfg.person("kid") || r.a.n.cfg.Shares["nas/media"].Hourly == 3 {
+			t.Fatal("one overwrote the other")
+		}
+		r.home("5")
+		r.sel(pSnaps, "media")
+		r.keys("e")
+		r.form().get("Hourly").text = "3"
+		r.keys("enter")
+		r.clean()
+		if r.a.n.cfg.Shares["nas/media"].Hourly != 3 {
+			t.Fatal("not saved the second time")
+		}
+	})
+
+	step("a damaged settings file is left alone", func(r *rig, t *testing.T) {
+		r.sh("cp %s /tmp/cfg && head -c 200 /tmp/cfg > %s", cfgPath, cfgPath)
+		r.home("4")
+		r.keys("p", "down", "down", "enter", "'eve", "tab", "'pw3", "enter")
+		troubled("settings file is damaged")
+		r.sh("head -c 200 /tmp/cfg | cmp - %s && ! id eve", cfgPath)
+		if err := takeSnapshots(); err == nil {
+			t.Fatal("snapshots ran without settings")
+		}
+		r.sh("cp /tmp/cfg %s", cfgPath)
+		r.refresh()
+	})
+
+	step("the whole pool drops dead", func(r *rig, t *testing.T) {
+		check()
+		r.sh("for s in %s %s; do echo 1 > /sys/block/$s/device/delete; done", r.bySerial("RIG0001").dev, r.bySerial("RIG0002").dev)
+		c := exec.Command("sh", "-c", "echo x > /nas/media/late; sync")
+		c.Start()
+		time.Sleep(3 * time.Second)
+		at := time.Now()
+		if err := check(); err != nil {
+			t.Fatal(err)
+		}
+		r.refresh()
+		took := time.Since(at)
+		t.Log(took, r.a.n.alerts[0].Text, "/", r.a.n.alerts[0].Detail)
+		if r.a.n.alerts[0].Sev != "bad" || took > 100*time.Second {
+			t.Fatal("no alert, or late")
+		}
+		r.home("1")
+		t.Log("\n" + r.screen())
+		r.sh("for h in /sys/class/scsi_host/host*/scan; do echo '- - -' > $h; done; udevadm settle; sleep 1")
+		r.home("1")
+		r.keys("c")
+		r.clean()
+		time.Sleep(2 * time.Second)
+		check()
+		r.refresh()
+		if p := r.a.n.pool("nas"); p == nil || p.state != "ONLINE" {
+			t.Fatalf("not back: %+v\n%s", p, r.sh("zpool status"))
+		}
+	})
+
+	step("a pool that never comes back", func(r *rig, t *testing.T) {
+		r.sh("head -c 300M /dev/urandom > /nas/media/y; sync; dd if=/dev/urandom of=%s bs=1M seek=100 count=2000 status=none; zpool export nas; zpool import -d /dev/disk/by-id nas; zpool scrub -w nas", r.bySerial("RIG0001").id+"-part1")
+		r.home("3")
+		d := r.bySerial("RIG0001")
+		t.Log("errors", d.zr, d.zw, d.zc, d.zstate)
+		if d.zc == 0 {
+			t.Fatal("the damage went unnoticed")
+		}
+		r.sel(pDisks, "RIG0001")
+		r.keys("c")
+		r.clean()
+		if d = r.bySerial("RIG0001"); d.zr+d.zw+d.zc > 0 || d.zstate != "ONLINE" {
+			t.Fatal("not cleared")
+		}
+		r.sh("zpool wait -t resilver nas; zpool export -f nas")
+		r.home("1")
+		if len(r.a.n.lost) != 1 {
+			t.Fatal(r.a.n.lost)
+		}
+		r.keys("i")
+		if s := r.screen(); strings.Contains(s, "forget nas") {
+			t.Fatal("offered to forget a pool that is right here")
+		}
+		r.keys("esc")
+		r.sh("for d in %s %s; do wipefs -aq $d-part* $d; zpool labelclear -f $d-part1; done; udevadm settle; true", r.bySerial("RIG0001").id, r.bySerial("RIG0002").id)
+		r.home("1")
+		r.keys("i", "enter")
+		t.Log("\n" + r.screen())
+		r.keys("'nas", "enter")
+		r.clean()
+		if len(r.a.n.lost)+len(r.a.n.cfg.Pools)+len(r.a.n.cfg.Shares) != 0 {
+			t.Fatalf("%+v", r.a.n.cfg)
+		}
+	})
+	r.home("4")
+	for range 2 {
+		r.keys("p", "enter", "down", "enter", "enter")
+		r.clean()
+	}
+}
+
+// TestRigOdd tries names and passwords nobody should pick, and alerts to a real
+// ntfy server when NTFY gives its address.
+func TestRigOdd(t *testing.T) {
+	r := setup(t)
+	if len(r.a.n.pools) > 0 {
+		t.Fatal("start without pools")
+	}
+	r.home("1")
+	r.keys("n", "'tank")
+	r.pickDisks("RIG0001", "RIG0002")
+	r.keys("enter", "'tank", "enter")
+	r.clean()
+
+	people := []struct{ name, pass string }{
+		{"ann", "it's \"quoted\" \\ $HOME `id`"}, {"ben", "100%% # ; | & <> ~"}, {"cat-2", strings.Repeat("long pass ", 12) + "x"}, {"dee", " starts and ends with a space "},
+	}
+	for _, p := range people {
+		r.home("4")
+		r.a.peopleMenu()
+		r.a.over[0].(*Menu).items[len(r.a.n.cfg.People)].do()
+		r.a.over = r.a.over[len(r.a.over)-1:]
+		r.form().get("Name").text, r.form().get("Password").text = p.name, p.pass
+		r.keys("enter")
+		if len(r.a.over) > 0 {
+			t.Errorf("%s: %s", p.name, r.screen())
+			r.a.over = nil
+		}
+	}
+	for _, bad := range []string{"root", "nobody", "backup", "platter", "guests", "sshd", "users", "audio", "Nic", "-x", "a b", "x;id", ""} {
+		r.home("4")
+		r.a.peopleMenu()
+		r.a.over[0].(*Menu).items[len(r.a.n.cfg.People)].do()
+		r.a.over = r.a.over[len(r.a.over)-1:]
+		r.form().get("Name").text, r.form().get("Password").text = bad, "pw"
+		r.keys("enter")
+		if f, ok := r.a.over[len(r.a.over)-1].(*Form); !ok || f.err == "" {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+	shares := []string{"a", "con", strings.Repeat("n", 31), "x-", "smb", "media-1"}
+	for _, s := range shares {
+		r.home("4")
+		r.keys("n", "'"+s)
+		for _, p := range r.a.n.cfg.People {
+			r.form().get(p.Name).sel = accWrite
+		}
+		r.keys("enter", "enter")
+		r.clean()
+	}
+	for _, p := range r.a.n.cfg.People {
+		pass := ""
+		for _, x := range people {
+			if x.name == p.Name {
+				pass = x.pass
+			}
+		}
+		for _, s := range shares {
+			if out, err := exec.Command("smbclient", "//127.0.0.1/"+s, "-U", p.Name+"%"+pass, "-c", "ls").CombinedOutput(); err != nil {
+				t.Errorf("%s on %s: %s", p.Name, s, out)
+			}
+		}
+	}
+	for _, bad := range []string{"global", "homes", "print$", "A", "a/b", "..", "tank", "a", strings.Repeat("n", 32)} {
+		r.home("4")
+		r.keys("n", "'"+bad, "enter")
+		if f, ok := r.a.over[len(r.a.over)-1].(*Form); bad != "tank" && (!ok || f.err == "") {
+			t.Errorf("share %q was accepted", bad)
+		}
+	}
+
+	if u := os.Getenv("NTFY"); u != "" {
+		topic := fmt.Sprintf("platter-test-%d", time.Now().UnixNano())
+		set := func(url string) {
+			r.home("6")
+			r.keys("s")
+			f := r.form()
+			f.get("ntfy").on[0], f.get("Server").text, f.get("Topic").text, f.get("ntfy gets").sel = true, url, topic, 1
+			r.keys("enter")
+		}
+		set(u + "/")
+		r.clean()
+		// Nobody there for a while: nothing gets lost, and nobody waits long.
+		c := r.a.n.cfg.clone()
+		c.Deliver.URL = "http://192.0.2.1:9"
+		if err := runPlan([]Step{c.save()}); err != nil {
+			t.Fatal(err)
+		}
+		r.refresh()
+		at := time.Now()
+		var l []*Alert
+		for i, sev := range []string{"bad", "warn", "info"} {
+			l = append(l, &Alert{Sev: sev, Text: fmt.Sprintf("Test %d with ü and \"quotes\"", i), Detail: "Line one.\nLine two & <b>."})
+		}
+		raise(r.a.n, l)
+		if d := time.Since(at); d > 15*time.Second {
+			t.Errorf("waited %s on a server that is away", d)
+		}
+		c = r.a.n.cfg.clone()
+		c.Deliver.URL = u
+		if err := runPlan([]Step{c.save()}); err != nil {
+			t.Fatal(err)
+		}
+		r.refresh()
+		raise(r.a.n, nil)
+		time.Sleep(time.Second)
+		got := r.sh("curl -s -m 10 '%s/%s/json?poll=1'", u, topic)
+		t.Log(got)
+		for _, want := range []string{"Test from Platter", "Test 0 with ü", "Test 1", "Test 2", "\"priority\":5", "\"priority\":4", "Line two & <b>."} {
+			if !strings.Contains(strings.NewReplacer("\\u0026", "&", "\\u003c", "<", "\\u003e", ">").Replace(got), want) {
+				t.Errorf("no %s", want)
+			}
+		}
+		if n := strings.Count(got, "\"event\":\"message\""); n != 4 {
+			t.Errorf("%d messages", n)
+		}
+	}
+}
+
+// TestRigMonkey presses random keys for a minute, and everything it decides to do
+// really happens, except to the name and the network of this server.
+func TestRigMonkey(t *testing.T) {
+	r := setup(t)
+	real, plans, failed := runPlan, 0, map[string]int{}
+	defer func() { runPlan = real }()
+	runPlan = func(p []Step) error {
+		for _, s := range p {
+			if x := s.String(); strings.Contains(x, "netplan") || strings.Contains(x, "hostname") || strings.Contains(x, "net-") {
+				return fmt.Errorf("not in this test")
+			}
+		}
+		plans++
+		err := real(p)
+		if err != nil {
+			failed[oneLine(err.Error())]++
+		}
+		return err
+	}
+	seed := time.Now().UnixNano()
+	t.Log("seed", seed)
+	rng := rand.New(rand.NewSource(seed))
+	keys := []string{"1", "3", "4", "4", "5", "1", "tab", "up", "down", "down", "left", "right", "enter", "enter", "enter", "esc", "space", "space",
+		"a", "d", "e", "i", "n", "n", "n", "p", "r", "s", "x"}
+	r.a.full = true
+	for end := time.Now().Add(75 * time.Second); time.Now().Before(end); {
+		if len(r.a.over) > 0 {
+			switch o := r.a.over[len(r.a.over)-1].(type) {
+			case *Confirm:
+				if rng.Intn(4) > 0 {
+					o.typed = o.need
+				}
+			case *Form:
+				for _, x := range o.fields {
+					if x.kind == kText && x.text == "" && rng.Intn(2) == 0 {
+						x.text = []string{"tank", "fast", "one", "two", "three", "iqn.2020-01.com.example:x", "2"}[rng.Intn(7)]
+					}
+					if x.kind == kMulti && rng.Intn(3) == 0 {
+						x.on[rng.Intn(len(x.on))] = true
+					}
+				}
+			}
+			if len(r.a.over) > 4 {
+				t.Fatal("windows piling up")
+			}
+		} else if !r.a.full {
+			r.a.full = true
+		}
+		k := keys[rng.Intn(len(keys))]
+		txt := ""
+		if len(k) == 1 {
+			txt = k
+		}
+		r.a.press(k, txt)
+		r.pump()
+		r.a.quit = false
+		if rng.Intn(150) == 0 {
+			if err := takeSnapshots(); err != nil {
+				t.Log("snapshots: ", err)
+			}
+			if err := check(); err != nil {
+				t.Error("check: ", err)
+			}
+		}
+	}
+	r.a.over = nil
+	r.refresh()
+	t.Log(plans, "changes made")
+	for e, n := range failed {
+		t.Log(n, "x", e)
+	}
+	n := r.a.n
+	if n.cfgErr+n.err != "" || len(n.drift) > 0 || len(n.lost) > 0 {
+		t.Errorf("%s %s drift %v lost %v", n.cfgErr, n.err, n.drift, n.lost)
+	}
+	for _, p := range n.pools {
+		t.Log(p.name, p.state, p.layout())
+		if p.state != "ONLINE" || p.errors > 0 {
+			t.Error("a pool is broken")
+		}
+	}
+	for _, s := range n.shares {
+		t.Log(s.path, s.kinds(), s.missing, s.live)
+		if s.missing || s.c().Target != "" && !s.live {
+			t.Errorf("%s: missing %v, live %v", s.path, s.missing, s.live)
+		}
+	}
+	if plans < 20 {
+		t.Error("too few changes to mean anything")
+	}
+}
+
+// TestRigChurn keeps changing things until somebody pulls the plug.
+func TestRigChurn(t *testing.T) {
+	r := setup(t)
+	if r.a.n.pool("tank") == nil {
+		r.home("1")
+		r.keys("n", "'tank")
+		r.pickDisks("RIG0001", "RIG0002")
+		r.keys("enter", "'tank", "enter")
+		r.clean()
+	}
+	for i := 0; ; i++ {
+		n := fmt.Sprintf("s%d", time.Now().UnixNano()%1e9)
+		r.home("4")
+		r.keys("n", "'"+n)
+		r.form().get("NFS").on[0] = i%2 == 0
+		r.keys("enter", "enter")
+		r.clean()
+		if l := r.a.n.shares; len(l) > 4 {
+			x := l[i%len(l)].name
+			r.sel(pShares, x)
+			r.keys("d", "'"+x, "enter")
+			r.clean()
+		}
+	}
+}
+
+// TestRigAfter looks at what a power cut left behind.
+func TestRigAfter(t *testing.T) {
+	r := setup(t)
+	n := r.a.n
+	if n.cfgErr+n.err != "" || len(n.lost) > 0 {
+		t.Fatalf("%s %s lost %v", n.cfgErr, n.err, n.lost)
+	}
+	for _, p := range n.pools {
+		t.Log(p.name, p.state, p.layout(), p.job)
+		if p.state != "ONLINE" && os.Getenv("DEGRADED_OK") == "" || p.errors > 0 {
+			t.Error("pool in trouble")
+		}
+	}
+	t.Log("drift", n.drift, "smb", n.on["smb"], "nfs", n.on["nfs"])
+	for _, s := range n.shares {
+		t.Log(s.path, s.kinds(), "missing", s.missing, "configured", s.cfg != nil)
+	}
+	r.sh("testparm -s >/dev/null 2>&1 && ls /etc/platter")
 }
 
 // The next two run on either side of a dead network, so each stands alone.

@@ -91,8 +91,11 @@ func collect() *NAS {
 	health := loadHealth()
 	n.checks = health.At
 	n.readDisks(health)
-	if e := n.readPools(health); e != nil && n.err == "" {
-		n.err = e.Error()
+	if e := n.readPools(health); e != nil {
+		n.blind = e.Error()
+		if n.err == "" {
+			n.err = n.blind
+		}
 	}
 	if e := n.readShares(); e != nil && n.err == "" {
 		n.err = e.Error()
@@ -104,7 +107,7 @@ func collect() *NAS {
 	n.on["nfs"] = strings.TrimSpace(readStr("/proc/fs/nfsd/threads")) > "0"
 	n.on["iscsi"] = len(glob("/sys/kernel/config/target/iscsi/iqn.*")) > 0
 	for _, p := range n.cfg.Pools {
-		if n.pool(p) == nil {
+		if n.pool(p) == nil && n.blind == "" {
 			n.lost = append(n.lost, p)
 		}
 	}
@@ -436,6 +439,7 @@ func (n *NAS) readShares() error {
 	rows, err := zfsList("filesystem,volume,snapshot")
 	seen := map[string]bool{}
 	n.cfg.mounts = map[string]string{}
+	n.nested, n.opened = map[string]int{}, map[string]bool{}
 	names := map[string]bool{}
 	for _, c := range n.cfg.Shares {
 		names[c.Name] = true
@@ -458,6 +462,14 @@ func (n *NAS) readShares() error {
 				p.size = p.used + atof(f[3])/tib
 			}
 			continue
+		}
+		if f[7] != "-" {
+			n.opened[f[7]] = true
+		}
+		for i := range name {
+			if name[i] == '/' && i > len(pool) {
+				n.nested[name[:i]]++
+			}
 		}
 		c := n.cfg.Shares[name]
 		if c == nil && (strings.Contains(rest, "/") || strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "ix-")) {

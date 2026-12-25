@@ -14,6 +14,7 @@ const (
 	smbPath     = "/etc/samba/smb.conf"
 	exportsPath = "/etc/exports.d/platter.exports"
 	smbOverride = etcDir + "/override/smb.conf"
+	halfWay     = varDir + "/half-way"
 	owner       = "platter" // owns every file in shares that don't keep Linux permissions
 )
 
@@ -118,7 +119,9 @@ func ownerIDs() (int, int) {
 // publish writes the settings and brings Samba and NFS in line with them.
 // Each service only runs while something uses it.
 func publish(c *Config) []Step {
-	plan := []Step{c.save()}
+	// The mark is there while the files may not match the settings. After a power
+	// cut in between, `platter boot` puts them right.
+	plan := []Step{file(halfWay, "", 0600), c.save()}
 	tmp := etcDir + "/smb.conf.new"
 	plan = append(plan, file(tmp, smbConf(c), 0644), cmd("testparm", "-s", tmp), cmd("mv", tmp, smbPath))
 	if c.any(hasSMB) {
@@ -133,7 +136,24 @@ func publish(c *Config) []Step {
 		plan = append(plan, cmd("systemctl", "disable", "--now", "nfs-server"),
 			try("systemctl", "stop", "nfs-mountd", "rpc-statd", "rpcbind.socket", "rpcbind.service"))
 	}
-	return plan
+	return append(plan, cmd("rm", "-f", halfWay))
+}
+
+// finish is publish for while the server starts. systemd holds the services back
+// until that is done, so this may not wait for them.
+func finish(c *Config) []Step {
+	plan := []Step{file(smbPath, smbConf(c), 0644), file(exportsPath, exportsFile(c), 0644)}
+	for _, x := range []struct {
+		unit string
+		on   bool
+	}{{"smbd", c.any(hasSMB)}, {"nfs-server", c.any(hasNFS)}} {
+		able, do := "disable", "stop"
+		if x.on {
+			able, do = "enable", "start"
+		}
+		plan = append(plan, cmd("systemctl", able, x.unit), cmd("systemctl", "--no-block", do, x.unit))
+	}
+	return append(plan, cmd("rm", "-f", halfWay))
 }
 
 // drift lists generated files that somebody has edited by hand.
