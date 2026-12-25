@@ -210,3 +210,17 @@ func TestRecovered(t *testing.T) {
 		t.Error("a pool that is gone is not back")
 	}
 }
+
+func TestFullness(t *testing.T) {
+	for used, want := range map[float64]string{79: "", 80: "pool-full:tank:80", 90: "pool-full:tank:90", 98: "pool-full:tank:98"} {
+		if k, _ := fullness(&Pool{name: "tank", size: 100, used: used}, true); k != want {
+			t.Errorf("%v%%: %q, want %q", used, k, want)
+		}
+	}
+	open := map[string]string{"pool-full:tank:90": "x"}
+	for k, want := range map[string]bool{"pool-full:tank:80": true, "pool-full:tank:90": true, "pool-full:tank:98": false, "pool-full:tan2:80": false} {
+		if known(open, k) != want {
+			t.Errorf("%s known: %v", k, !want)
+		}
+	}
+}

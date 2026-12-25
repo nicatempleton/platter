@@ -20,7 +20,7 @@ const usage = `Platter runs your NAS from the terminal.
   --theme NAME         Midnight, Gruvbox, Nord or Paper
   --truecolor          force 24-bit colour, handy over ssh
 
-Used by timers and services: check, snapshots, boot, shutdown, net-undo
+Used by timers and services: check, space, snapshots, boot, shutdown, net-undo
 `
 
 func main() {
@@ -48,7 +48,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	jobs := map[string]func() error{"install": install, "check": check, "snapshots": takeSnapshots, "boot": boot, "shutdown": shutdown, "net-undo": netUndo}
+	jobs := map[string]func() error{"install": install, "check": check, "space": space, "snapshots": takeSnapshots, "boot": boot, "shutdown": shutdown, "net-undo": netUndo}
 	if c := flag.Arg(0); c != "" {
 		f := jobs[c]
 		if f == nil || flag.NArg() > 1 {

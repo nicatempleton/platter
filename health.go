@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -222,7 +223,7 @@ func check() error {
 	found := problems(n)
 	var fresh []*Alert
 	for k, a := range found {
-		if _, known := hf.Open[k]; !known {
+		if !known(hf.Open, k) {
 			fresh = append(fresh, a)
 		}
 	}
@@ -278,6 +279,78 @@ func scanAlert(p *Pool) *Alert {
 	return a
 }
 
+// fullness warns about space. The key changes with each level, so every level
+// is sent once.
+func fullness(p *Pool, iscsi bool) (string, *Alert) {
+	det := size(p.free()) + " left."
+	if iscsi {
+		det += " When it is full, machines using an iSCSI disk here get write errors."
+	}
+	switch f := p.full(); {
+	case f >= .98:
+		return "pool-full:" + p.name + ":98", &Alert{Sev: "bad", Text: p.name + " is full", Detail: det + " Delete files or old snapshots, or add disks."}
+	case f >= .9:
+		return "pool-full:" + p.name + ":90", &Alert{Sev: "bad", Text: p.name + " is over 90% full", Detail: det + " ZFS slows down badly as it fills. Free some space or add disks."}
+	case f >= .8:
+		return "pool-full:" + p.name + ":80", &Alert{Sev: "warn", Text: p.name + " is over 80% full", Detail: det}
+	}
+	return "", nil
+}
+
+// known says if a problem was sent before. A pool that drops from 90% to 80%
+// is getting better, so the lower level is no news.
+func known(open map[string]string, key string) bool {
+	if open[key] != "" {
+		return true
+	}
+	if !strings.HasPrefix(key, "pool-full:") {
+		return false
+	}
+	at := strings.LastIndex(key, ":") + 1
+	for k := range open {
+		if len(k) == len(key) && k[:at] == key[:at] && k[at:] > key[at:] {
+			return true
+		}
+	}
+	return false
+}
+
+// space is the part of check that can't wait ten minutes, because a big copy
+// fills a pool in less. It reads no disks, so it can run every minute. Levels
+// that no longer hold are left for check to clear.
+func space() error {
+	unlock, err := lock("check")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	hf := loadHealth()
+	n := &NAS{snaps: map[string][]Snap{}}
+	n.host, _ = os.Hostname()
+	if n.cfg, err = loadConfig(); err != nil {
+		return err
+	}
+	if err := errors.Join(n.readPools(hf), n.readShares()); err != nil {
+		return err
+	}
+	var fresh []*Alert
+	for _, p := range n.pools {
+		if k, a := fullness(p, n.cfg.iscsiOn(p.name)); a != nil && hf.Open[k] == "" {
+			if !known(hf.Open, k) {
+				fresh = append(fresh, a)
+			}
+			hf.Open[k] = a.Text
+		}
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	if err := saveJSON(healthPath, hf, 0600); err != nil {
+		return err
+	}
+	return raise(n, fresh)
+}
+
 // problems lists what is wrong right now. The key stays the same for as long
 // as the problem lasts and changes when it gets worse.
 func problems(n *NAS) map[string]*Alert {
@@ -307,11 +380,8 @@ func problems(n *NAS) map[string]*Alert {
 		case p.errors > 0:
 			o["pool-errors:"+p.name] = &Alert{Sev: "bad", Text: p.name + " has damaged data", Detail: "ZFS found errors it could not repair. zpool status -v " + p.name + " lists the files."}
 		}
-		switch f := p.full(); {
-		case f >= .9:
-			o["pool-full:"+p.name+":90"] = &Alert{Sev: "bad", Text: p.name + " is over 90% full", Detail: "ZFS slows down badly as it fills. Free some space or add disks."}
-		case f >= .8:
-			o["pool-full:"+p.name+":80"] = &Alert{Sev: "warn", Text: p.name + " is over 80% full", Detail: size(p.free()) + " left."}
+		if k, a := fullness(p, n.cfg.iscsiOn(p.name)); a != nil {
+			o[k] = a
 		}
 	}
 	for _, p := range n.lost {

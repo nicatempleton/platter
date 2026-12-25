@@ -511,10 +511,42 @@ func TestRig(t *testing.T) {
 		}
 		check()
 		r.refresh()
-		if !strings.Contains(r.a.n.alerts[0].Text+r.a.n.alerts[1].Text, "Fixed") {
+		if !strings.Contains(r.a.n.alerts[0].Text+r.a.n.alerts[1].Text, "tank is online again") {
 			t.Fatal("no all-clear")
 		}
 		r.sh("for h in /sys/class/scsi_host/host*/scan; do echo '- - -' > $h; done; udevadm settle; sleep 1")
+	})
+
+	step("space alerts", func(r *rig) {
+		t := r.T
+		level := func(pct int, want string) {
+			r.refresh()
+			had := len(r.a.n.alerts)
+			p := r.a.n.pool("tank")
+			r.sh("zfs create -o reservation=%.0f tank/ballast", (p.size*float64(pct)/100-p.used)*tib)
+			for range 2 { // the second look must stay quiet
+				if err := space(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.sh("zfs destroy tank/ballast")
+			r.refresh()
+			got := ""
+			for _, a := range r.a.n.alerts[:len(r.a.n.alerts)-had] {
+				got += a.Text + "; "
+			}
+			if got != want {
+				t.Fatalf("at %d%%: %q, want %q", pct, got, want)
+			}
+		}
+		level(70, "")
+		level(82, "tank is over 80% full; ")
+		level(92, "tank is over 90% full; ")
+		level(99, "tank is full; ")
+		level(82, "")
+		check() // clears what no longer holds
+		level(82, "tank is over 80% full; ")
+		check()
 	})
 
 	step("scrub and grow", func(r *rig) {

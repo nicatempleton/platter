@@ -36,7 +36,7 @@ func (a *App) showWork() *Viewer {
 	case pIO:
 		p("# Read live once a second, nothing is stored\n/proc/spl/kstat/zfs/POOL/objset-*    reads and writes, as programs see them\n/proc/diskstats                      how busy each disk is\n/proc/net/dev                        network")
 	case pDisks:
-		p("# platter-check.timer runs `platter check` every ten minutes. Per disk:\n#   smartctl -j -a -n standby DISK\n# Short self tests weekly and long ones monthly, between 02:00 and 05:00.\n# History is kept in %s\n", healthPath)
+		p("# platter-check.timer runs `platter check` every ten minutes, and `platter space` looks at\n# how full the pools are every minute. Per disk:\n#   smartctl -j -a -n standby DISK\n# Short self tests weekly and long ones monthly, between 02:00 and 05:00.\n# History is kept in %s\n", healthPath)
 		for _, d := range n.disks {
 			p("%-8s %s", d.dev, d.id)
 		}

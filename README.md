@@ -102,7 +102,7 @@ network undo, and coming back after a reboot.
 
 **Tried on a server in use**, a VM with a mirror and real files on it: a restart, two power
 cuts during writes, a disk that vanished during a copy and came back, a network change nobody confirmed,
-and a Proxmox VM running from an iSCSI disk. Every file was checked against its original afterwards.
+a pool filled to the last byte, and a Proxmox VM running from an iSCSI disk. Every file was checked against its original afterwards.
 
 **Not proven yet**
 - SMART readings and the bay light on physical disks
@@ -140,6 +140,7 @@ ZFS is the only record of pools, folders, sizes and snapshots.
 <summary><b>Timers and services</b></summary>
 
 - `platter-check.timer`: disks and pools every ten minutes, and on any ZFS state change
+- `platter-space.timer`: how full the pools are, every minute
 - `platter-snapshots.timer`: hourly
 - `platter-boot.service`: imports pools on late disks (iSCSI, slow USB) before sharing them, and exports
   iSCSI ones at shutdown

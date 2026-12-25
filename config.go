@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"strings"
 )
 
 const cfgPath = etcDir + "/platter.json"
@@ -67,6 +68,16 @@ func loadConfig() (*Config, error) {
 		return c, fmt.Errorf("%s: %w", cfgPath, err)
 	}
 	return c, nil
+}
+
+// iscsiOn says if a pool holds iSCSI disks.
+func (c *Config) iscsiOn(pool string) bool {
+	for ds, s := range c.Shares {
+		if s.Target != "" && strings.HasPrefix(ds, pool+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Config) clone() *Config {

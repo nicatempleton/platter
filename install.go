@@ -30,6 +30,26 @@ OnUnitActiveSec=10min
 [Install]
 WantedBy=timers.target
 `,
+	"platter-space.service": `[Unit]
+Description=Platter: warn when a pool fills up
+After=platter-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/platter space
+LogLevelMax=notice
+`,
+	"platter-space.timer": `[Unit]
+Description=Platter: check free space every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+`,
 	"platter-snapshots.service": `[Unit]
 Description=Platter: take and clear out snapshots
 After=platter-boot.service
@@ -173,7 +193,7 @@ func install() error {
 		file("/etc/zfs/zed.d/resilver_finish-platter.sh", "#!/bin/sh\nexec systemctl start --no-block platter-check.service\n", 0755),
 		cmd("systemctl", "daemon-reload"),
 		cmd("systemctl", "start", "zfs.target"),
-		cmd("systemctl", "enable", "--now", "zfs-zed", "platter-boot.service", "platter-check.timer", "platter-snapshots.timer"),
+		cmd("systemctl", "enable", "--now", "zfs-zed", "platter-boot.service", "platter-check.timer", "platter-space.timer", "platter-snapshots.timer"),
 		// Platter reads SMART itself, and nobody needs NetBIOS or Active Directory.
 		try("systemctl", "disable", "--now", "smartmontools", "nmbd", "winbind"),
 		try("systemctl", "disable", "rpcbind.socket", "rpcbind.service"), // the NFS server starts it when needed
