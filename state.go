@@ -28,6 +28,8 @@ type Disk struct {
 	vdev                          string
 	filling                       bool   // does not have all its data yet
 	stale                         bool   // filling, and no other disk stands in for it
+	covered                       bool   // dead, but a spare does its work
+	role                          string // log, cache, spare or standing in, for disks that hold no part of the pool
 	missing                       bool   // ZFS expects it but it is not there
 	holds                         string // why it cannot be used: system, or what is on it
 	system                        bool   // the running system lives here
@@ -36,7 +38,7 @@ type Disk struct {
 
 func (d *Disk) failed() bool {
 	switch d.zstate {
-	case "", "ONLINE", "DEGRADED":
+	case "", "ONLINE", "DEGRADED", "AVAIL":
 		return d.missing
 	}
 	return true
@@ -54,6 +56,8 @@ func (d *Disk) status() string {
 		return "WARN"
 	case d.system:
 		return "SYSTEM"
+	case d.role == "spare":
+		return "SPARE"
 	case d.pool != "":
 		return "OK"
 	case d.holds != "":
@@ -128,7 +132,7 @@ func (v *Vdev) spare() int {
 		n = 3
 	}
 	for _, d := range v.disks {
-		if d.failed() || d.stale {
+		if d.failed() && !d.covered || d.stale {
 			n--
 		}
 	}
@@ -158,6 +162,16 @@ func (p *Pool) data() (o []*Vdev) {
 	return
 }
 
+// vital are the groups the pool cannot live without.
+func (p *Pool) vital() (o []*Vdev) {
+	for _, v := range p.vdevs {
+		if v.class != "log" && v.class != "cache" && v.class != "spare" {
+			o = append(o, v)
+		}
+	}
+	return
+}
+
 func (p *Pool) layout() string {
 	d := p.data()
 	if len(d) == 0 {
@@ -178,7 +192,7 @@ func (p *Pool) layout() string {
 
 func (p *Pool) spare() int {
 	n := 99
-	for _, v := range p.data() {
+	for _, v := range p.vital() {
 		n = min(n, v.spare())
 	}
 	if n == 99 {
@@ -237,6 +251,7 @@ type Share struct {
 	cfg              *ShareCfg // nil when Platter has no settings for it
 	used             float64   // TiB
 	sizeG            float64   // GiB, volumes only
+	limitG           float64   // GiB, 0 when it may use the whole pool
 	mount            string
 	mounted          bool
 	origin           string // the snapshot it was opened from
@@ -300,6 +315,7 @@ type NAS struct {
 	alerts []*Alert
 	net4   Net
 	iface  string
+	links  []*Link
 	up     time.Duration
 	on     map[string]bool // smb, nfs, iscsi
 	lost   []string        // expected pools that are not here

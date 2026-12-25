@@ -102,7 +102,7 @@ func collect() *NAS {
 	}
 	n.readClients()
 	n.alerts = loadAlerts()
-	n.iface, n.net4 = readNet()
+	n.readNet()
 	n.on["smb"] = exists("/run/samba/smbd.pid") || active("smbd")
 	n.on["nfs"] = strings.TrimSpace(readStr("/proc/fs/nfsd/threads")) > "0"
 	n.on["iscsi"] = len(glob("/sys/kernel/config/target/iscsi/iqn.*")) > 0
@@ -310,14 +310,39 @@ func (n *NAS) readPools(h *HealthFile) error {
 			var walk func(v *zVdev, filling bool)
 			walk = func(v *zVdev, filling bool) {
 				if len(v.Kids) > 0 {
-					f := filling || v.Type == "replacing" || v.Type == "spare"
 					ks := kids(v.Kids)
+					fresh := -1 // the one that takes over
+					if v.Type == "replacing" || v.Type == "spare" {
+						fresh = len(ks) - 1
+						for i, k := range ks {
+							if num(k.Done) > 0 || k.Class == "spare" {
+								fresh = i
+							}
+						}
+					}
+					from := len(g.disks)
 					for i, k := range ks {
-						walk(k, f && i == len(ks)-1)
+						// A spare that has everything stays on until the dead disk is replaced.
+						walk(k, i == fresh && (v.Type == "replacing" || resilver) || filling && fresh < 0)
+					}
+					if now := g.disks[from:]; v.Type == "spare" {
+						for _, d := range now {
+							d.covered = d.failed() && len(now) > 1
+						}
+						for _, d := range now {
+							if d.covered {
+								for _, o := range now {
+									d.covered = d.covered && (o == d || !o.failed() && !o.filling)
+								}
+							}
+						}
 					}
 					return
 				}
 				d := n.findDisk(v.Path)
+				if class == "spare" && v.State == "INUSE" {
+					return // it is in the list already, at the place where it helps out
+				}
 				if d == nil || d.pool != "" {
 					d = &Disk{missing: true, dev: "gone", id: partSuffix.ReplaceAllString(v.Path, "")}
 					if d.id == "" {
@@ -335,20 +360,31 @@ func (n *NAS) readPools(h *HealthFile) error {
 				d.pool, d.vdev, d.zstate, d.guid, d.zpath = z.Name, g.name, v.State, string(v.GUID), v.Path
 				d.zr, d.zw, d.zc = int(num(v.R)), int(num(v.W)), int(num(v.C))
 				d.stale = !filling && resilver && num(v.Done) > 0
-				d.filling, d.holds = filling || d.stale, ""
+				d.filling, d.holds, d.role = filling || d.stale, "", class
+				switch {
+				case v.Class == "spare" && class != "spare":
+					d.role = "standing in"
+				case class != "log" && class != "cache" && class != "spare":
+					d.role = "" // it holds data
+				}
 				g.disks = append(g.disks, d)
 			}
 			walk(v, false)
-			p.vdevs = append(p.vdevs, g)
+			if len(g.disks) > 0 {
+				p.vdevs = append(p.vdevs, g)
+			}
 		}
 		for _, root := range z.Vdevs {
 			for _, v := range kids(root.Kids) {
 				add(v, v.Class)
 			}
 		}
-		for class, m := range map[string]map[string]*zVdev{"log": z.Logs, "cache": z.Cache, "spare": z.Spares} {
-			for _, v := range kids(m) {
-				add(v, class)
+		for _, x := range []struct {
+			class string
+			m     map[string]*zVdev
+		}{{"log", z.Logs}, {"cache", z.Cache}, {"spare", z.Spares}} {
+			for _, v := range kids(x.m) {
+				add(v, x.class)
 			}
 		}
 		if s := z.Scan; s != nil {
@@ -417,7 +453,7 @@ func progress(kind string, done, total, start float64) *Job {
 }
 
 func zfsList(kinds string) ([][]string, error) {
-	out, err := read("zfs", "list", "-Hp", "-t", kinds, "-o", "name,type,used,avail,volsize,mountpoint,mounted,origin,creation")
+	out, err := read("zfs", "list", "-Hp", "-t", kinds, "-o", "name,type,used,avail,volsize,mountpoint,mounted,origin,creation,refquota")
 	if err != nil {
 		if strings.Contains(err.Error(), "no datasets available") {
 			return nil, nil
@@ -426,7 +462,7 @@ func zfsList(kinds string) ([][]string, error) {
 	}
 	var o [][]string
 	for _, l := range strings.Split(string(out), "\n") {
-		if f := strings.Split(l, "\t"); len(f) == 9 {
+		if f := strings.Split(l, "\t"); len(f) == 10 {
 			o = append(o, f)
 		}
 	}
@@ -472,11 +508,14 @@ func (n *NAS) readShares() error {
 			}
 		}
 		c := n.cfg.Shares[name]
+		if c == nil && name == n.cfg.Homes {
+			continue // only there to hold the home folders
+		}
 		if c == nil && (strings.Contains(rest, "/") || strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "ix-")) {
 			continue // nested or somebody else's housekeeping
 		}
 		s := &Share{name: rest, path: name, pool: pool, block: kind == "volume", cfg: c, used: atof(f[2]) / tib,
-			mount: f[5], mounted: f[6] == "yes"}
+			mount: f[5], mounted: f[6] == "yes", limitG: atof(f[9]) / (1 << 30)}
 		if f[7] != "-" {
 			s.origin = f[7]
 		}

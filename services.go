@@ -72,6 +72,9 @@ func smbConf(c *Config) string {
 				p("   write list = %s", strings.Join(wr, " "))
 			}
 		}
+		if s.Private {
+			p("   access based share enum = yes")
+		}
 		if !s.KeepPerms {
 			p("   force user = %s\n   force group = %s\n   create mask = 0664\n   directory mask = 0775", owner, owner)
 		}
@@ -255,8 +258,11 @@ func dropPerson(c *Config, name string) []Step {
 		}
 	}
 	c.People = keep
-	for _, s := range c.Shares {
+	for path, s := range c.Shares {
 		delete(s.Access, name)
+		if c.Homes != "" && path == c.Homes+"/"+name {
+			s.SMB = false // the files stay
+		}
 	}
 	plan = append([]Step{try("smbpasswd", "-x", name)}, plan...)
 	return append(plan, publish(c)...)

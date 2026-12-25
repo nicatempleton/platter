@@ -34,17 +34,21 @@ file back. Platter does that over SSH, in one app, and stays out of the way.
   Press `w` on any screen for the real config behind it.
 - **No lock-in.** Underneath are ordinary ZFS, Samba, NFS and LIO. Remove Platter and your shares keep
   working.
-- **It can't lock you out.** Network changes undo themselves unless you confirm them from the new address.
+- **It can't lock you out.** Network changes undo themselves unless you confirm them from the new address,
+  and SSH passwords can only go off once a key has worked.
 
 ## What it does
 
 | | |
 |---|---|
-| **Pools** | Create, import, grow by a disk or by a whole mirrored pair or raidz group, scrub, replace a dead disk, destroy. Takes in pools from TrueNAS and other ZFS systems. Mirror, raidz1, raidz2, raidz3 or single |
+| **Pools** | Create, import, grow by a disk or by a whole mirrored pair or raidz group, scrub, replace a dead disk, destroy. Spare, cache and log disks. Takes in pools from TrueNAS and other ZFS systems. Mirror, raidz1, raidz2, raidz3 or single |
 | **Shares** | SMB, NFS and iSCSI. Each person gets none, read, or read/write. No ACL maze |
+| **Home folders** | A checkbox on the account: a private SMB folder only that person can see and open, with its own size limit and snapshots |
 | **Snapshots** | Hourly, daily, weekly and monthly. Open an old version beside the live one, or roll back. Offered to Windows as "Previous Versions" |
 | **Disk health** | SMART, scheduled self tests, and 30 days of temperature, latency and bad sectors |
 | **Alerts** | Discord and ntfy, with retries when they can't be reached |
+| **Network** | Address or DHCP for every connection, and teams of ports for failover or LACP. Works with netplan and with `/etc/network/interfaces` |
+| **The server itself** | System updates with a check that ZFS is ready for the new kernel, SSH keys and passwords, restart and shut down |
 | **Live view** | Throughput, network and how busy each disk is, once a second |
 
 ### Think before you destroy
@@ -106,7 +110,12 @@ SSH connection that dropped half way through a change, two people using it at on
 cuts during writes, a disk that vanished during a copy and came back, a network change nobody confirmed,
 a pool filled to the last byte, and a Proxmox VM running from an iSCSI disk. Every file was checked against its original afterwards.
 
+**Tested on two connected servers**: teams of ports with a cable pulled, LACP, fixed addresses and DHCP, and power
+cuts in the middle of a network change. A spare that takes over by itself, home folders nobody else gets into, and
+turning SSH passwords off without locking anyone out.
+
 **Not proven yet**
+- LACP with a real switch, only between two servers
 - Running on real hardware. SMART reports from four physical disks were read correctly, but nobody has seen
   the bay light work
 - A whole TrueNAS pool. A stand-in with the same ZFS features, and a real TrueNAS folder with Windows style
@@ -114,16 +123,10 @@ a pool filled to the last byte, and a Proxmox VM running from an iSCSI disk. Eve
 - "Previous Versions" on a real Windows machine, only with a Linux client
 - Long-term use
 
-**Roadmap: not built yet, in no particular order**
-- Home folders: a private SMB folder for each person, that only they can open
-- Network teaming: two or more network ports working as one, for failover or more bandwidth (LACP)
-- Log, cache and spare disks
-- UPS shutdown
-- System updates and SSH settings
-- Changing network settings on servers that don't use netplan (Debian's cloud images do), or that have more
-  than one network connection
+**Roadmap: not built yet**
+- UPS shutdown, for a UPS on this server or on another machine (NUT)
 
-Versions stay below 1.0 until that list is shorter. The middle number goes up for features and the
+Versions stay below 1.0 until it has proven itself on real hardware. The middle number goes up for features and the
 last one for fixes. `platter --version` shows yours, and each version has a git tag.
 
 ## Under the hood
@@ -148,6 +151,7 @@ ZFS is the only record of pools, folders, sizes and snapshots.
 - `platter-check.timer`: disks and pools every ten minutes, and on any ZFS state change
 - `platter-space.timer`: how full the pools are, every minute
 - `platter-snapshots.timer`: hourly
+- `platter-updates.timer`: looks for system updates once a day, and installs nothing
 - `platter-boot.service`: imports pools on late disks (iSCSI, slow USB) before sharing them, and exports
   iSCSI ones at shutdown
 - `zfs-scrub-monthly@POOL.timer`: Debian's own, switched on for each pool

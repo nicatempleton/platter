@@ -67,6 +67,8 @@ func (a *App) poolDetail(r Area, p *Pool) {
 			}
 			if d.filling {
 				r.text(x+3, y, "FILLING", t.warn)
+			} else if d.role == "standing in" {
+				r.text(x+3, y, "STANDING IN", t.warn)
 			} else {
 				r.text(x+3, y, st, a.statusColor(st))
 			}
@@ -116,6 +118,16 @@ func (a *App) diskDetail(r Area, d *Disk) {
 	switch {
 	case d.pool != "":
 		use = "pool " + d.pool
+		switch d.role {
+		case "log":
+			use = "write log of " + d.pool
+		case "cache":
+			use = "read cache of " + d.pool
+		case "spare":
+			use = "spare of " + d.pool + ", ready to take over"
+		case "standing in":
+			use = "spare of " + d.pool + ", standing in for a dead disk"
+		}
 	case d.holds != "":
 		use = d.holds
 	}
@@ -231,8 +243,17 @@ func (a *App) shareDetail(r Area, s *Share) {
 			}
 		}
 	} else {
-		y = a.kv(r, y, "type", "folder", t.fg)
+		if who := n.cfg.homeOf(s.path); who == "" {
+			y = a.kv(r, y, "type", "folder", t.fg)
+		} else if n.cfg.person(who) {
+			y = a.kv(r, y, "type", "home folder of "+who, t.fg)
+		} else {
+			y = a.kv(r, y, "type", "home folder of "+who+", who is gone", t.warn)
+		}
 		y = a.kv(r, y, "used", size(s.used)+" on "+s.pool, t.fg)
+		if s.limitG > 0 {
+			y = a.kv(r, y, "limit", fmt.Sprintf("%.4gG, old versions not counted", s.limitG), t.fg)
+		}
 		if !s.mounted {
 			y = a.kv(r, y, "problem", "not mounted", t.bad)
 		}
@@ -259,6 +280,9 @@ func (a *App) shareDetail(r Area, s *Share) {
 		}
 		if c.SMB {
 			for _, p := range n.who() {
+				if c.Private && c.Access[p] == 0 {
+					continue
+				}
 				r.textB(0, y, pad(p, 13), t.title)
 				v := c.Access[p]
 				r.text(13, y, accText[v], []Color{t.dim, t.fg, t.ok}[v])

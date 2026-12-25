@@ -20,6 +20,7 @@ type Config struct {
 	People  []Person             `json:"people"`
 	Shares  map[string]*ShareCfg `json:"shares"` // by dataset, such as tank/media
 	Pools   []string             `json:"pools"`  // pools this server is expected to have
+	Homes   string               `json:"home_folders,omitempty"` // the folder they are all in, such as tank/homes
 	Deliver Delivery             `json:"alerts"`
 
 	mounts map[string]string // where ZFS has mounted things, not saved
@@ -35,7 +36,8 @@ type ShareCfg struct {
 	Name      string         `json:"name"`
 	SMB       bool           `json:"smb,omitempty"`
 	NFS       bool           `json:"nfs,omitempty"`
-	Access    map[string]int `json:"access,omitempty"` // 1 read, 2 read/write
+	Access    map[string]int `json:"access,omitempty"`  // 1 read, 2 read/write
+	Private   bool           `json:"private,omitempty"` // others do not even see that it is there
 	NFSNet    string         `json:"nfs_devices,omitempty"`
 	NFSWrite  bool           `json:"nfs_write,omitempty"`
 	KeepPerms bool           `json:"keep_linux_permissions,omitempty"`
@@ -93,6 +95,9 @@ func (c *Config) dropPool(name string) {
 		}
 	}
 	c.Pools = keep
+	if strings.HasPrefix(c.Homes, name+"/") {
+		c.Homes = ""
+	}
 }
 
 func (c *Config) clone() *Config {

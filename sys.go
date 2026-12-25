@@ -34,6 +34,7 @@ type Step struct {
 	note  string // how a fn is described
 	soft  bool   // carry on if it fails
 	slow  bool   // goes through every file, which can take many hours
+	limit time.Duration
 }
 
 func cmd(argv ...string) Step  { return Step{argv: argv} }
@@ -163,6 +164,8 @@ func runSteps(plan []Step) error {
 			limit := 20 * time.Minute
 			if s.slow {
 				limit = 48 * time.Hour
+			} else if s.limit > 0 {
+				limit = s.limit
 			}
 			_, err = runCmd(limit, s.stdin, s.argv)
 		}

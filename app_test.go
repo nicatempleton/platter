@@ -84,7 +84,7 @@ func TestNamelessClient(t *testing.T) {
 // Nothing it decides to do is carried out.
 func TestMonkey(t *testing.T) {
 	keys := []string{"1", "2", "3", "4", "5", "6", "tab", "shift+tab", "up", "down", "left", "right", "enter", "enter", "esc", "space",
-		"backspace", "a", "c", "d", "e", "h", "l", "n", "p", "r", "s", "t", "w", "?", "x", "x"}
+		"backspace", "a", "c", "d", "e", "o", "e", "h", "l", "n", "p", "r", "s", "t", "w", "?", "x", "x"}
 	plans := 0
 	for seed := int64(0); seed < 40; seed++ {
 		rng := rand.New(rand.NewSource(seed))
@@ -131,6 +131,68 @@ func TestMonkey(t *testing.T) {
 	}
 	if plans < 100 {
 		t.Fatalf("only %d changes tried", plans)
+	}
+}
+
+func TestUpdates(t *testing.T) {
+	l, held := parseUpdates(`Reading package lists...
+The following packages have been kept back:
+  foo bar
+The following packages will be upgraded:
+  samba
+Inst samba [2:4.22.3+dfsg-4] (2:4.22.8+dfsg-0+deb13u1 Debian-Security:13/stable-security [amd64]) []
+Inst linux-image-6.12.130+deb13-amd64 (6.12.130-1 Debian:13.4/stable [amd64])
+Conf samba (2:4.22.8+dfsg-0+deb13u1 Debian-Security:13/stable-security [amd64])
+`)
+	if held != 2 || len(l) != 2 || !l[0].Security || l[0].Was != "2:4.22.3+dfsg-4" || l[1].Security || l[1].Was != "" || l[1].Now != "6.12.130-1" {
+		t.Fatalf("%d %+v", held, l)
+	}
+	if !verLess("6.12.99+deb13-amd64", "6.12.118+deb13-amd64") || verLess("6.12.118", "6.12.118") || verLess("6.13.1", "6.12.9") {
+		t.Fatal("versions")
+	}
+	texts := func(was, now UpdateFile, auto bool) (s string) {
+		for _, a := range updateAlerts(was, now, auto) {
+			s += a.Sev + ":" + a.Text + ";"
+		}
+		return
+	}
+	none, both := UpdateFile{}, UpdateFile{List: l}
+	for _, x := range []struct {
+		was, now UpdateFile
+		auto     bool
+		want     string
+	}{
+		{none, both, false, "warn:1 new security update;"},
+		{none, both, true, "info:2 updates are waiting;"},
+		{both, both, false, ""},
+		{UpdateFile{List: l[1:]}, both, false, "warn:1 new security update;"},
+		{both, UpdateFile{Restart: "kernel"}, false, "info:A restart finishes the updates;"},
+		{both, UpdateFile{Restart: "kernel", NoZFS: "6.12.130"}, false, "bad:Do not restart yet: the new kernel has no ZFS;"},
+	} {
+		if got := texts(x.was, x.now, x.auto); got != x.want {
+			t.Errorf("got %q, want %q", got, x.want)
+		}
+	}
+}
+
+func TestWaysIn(t *testing.T) {
+	good, unused, forced := SSHKey{used: true}, SSHKey{}, SSHKey{used: true, limited: true}
+	for i, x := range []struct {
+		s    SSH
+		want int
+	}{
+		{SSH{password: true, pubkey: true, root: "key", logins: []*Login{{name: "a", uid: 1000, password: true}}}, 1},
+		{SSH{pubkey: true, root: "key", logins: []*Login{{name: "a", uid: 1000, password: true}}}, 0},
+		{SSH{pubkey: true, root: "no", logins: []*Login{{name: "a", uid: 1000, keys: []SSHKey{unused, forced}}}}, 0},
+		{SSH{pubkey: true, root: "no", logins: []*Login{{name: "a", uid: 1000, keys: []SSHKey{unused, good}}}}, 1},
+		{SSH{pubkey: true, root: "no", logins: []*Login{{name: "root", keys: []SSHKey{good}}}}, 0},
+		{SSH{pubkey: true, root: "key", logins: []*Login{{name: "root", keys: []SSHKey{good}}}}, 1},
+		{SSH{password: true, root: "key", logins: []*Login{{name: "root", password: true, keys: []SSHKey{good}}}}, 0},
+		{SSH{password: true, root: "yes", logins: []*Login{{name: "root", password: true}, {name: "b", uid: 1001}}}, 1},
+	} {
+		if got := x.s.waysIn(); len(got) != x.want {
+			t.Errorf("%d: %v", i, got)
+		}
 	}
 }
 
@@ -186,7 +248,7 @@ func TestNames(t *testing.T) {
 		}
 	}
 	for _, v := range []Net{{Addr: "192.168.1.10", GW: "192.168.1.1", DNS: "1.1.1.1"}, {Addr: "192.168.1.10/24", GW: "10.0.0.1", DNS: "1.1.1.1"}, {Addr: "192.168.1.10/24", GW: "192.168.1.10", DNS: "1.1.1.1"}, {Addr: "192.168.1.10/24", GW: "192.168.1.1", DNS: "x"}} {
-		if checkNet(v) == "" {
+		if checkNet(v, true) == "" {
 			t.Errorf("accepted %+v", v)
 		}
 	}
@@ -404,5 +466,145 @@ func TestSnapshotYear(t *testing.T) {
 	}
 	if fresh < 20 {
 		t.Errorf("only %d hourly snapshots after the clock was wrong", fresh)
+	}
+}
+
+// What is not Platter's business in the network files has to come out the same.
+func TestNetplan(t *testing.T) {
+	src := `network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    all-en:
+      match:
+        name: "en*"
+      dhcp4: true
+      dhcp6: true
+    storage:
+      match:
+        macaddress: "52:54:00:00:00:03"
+      mtu: 9000
+      addresses: ["10.9.0.2/24", "10.9.0.3/24", "fd00::2/64"]
+      routes:
+        - to: "10.10.0.0/16"
+          via: "10.9.0.1"
+  bridges:
+    br5:
+      interfaces: [storage]
+`
+	e1, e2, e3 := &Link{name: "en1", mac: "52:54:00:00:00:01", main: true}, &Link{name: "en2", mac: "52:54:00:00:00:02"}, &Link{name: "eth9", mac: "52:54:00:00:00:03"}
+	conf := func() *planConf {
+		c, err := parsePlan([]byte(src), []*Link{e1, e2, e3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	again := func(c *planConf) (*planConf, string) {
+		f, err := c.files()
+		if err != nil || len(f) != 1 {
+			t.Fatal(err, f)
+		}
+		o, err := parsePlan([]byte(f[ourNetplan]), c.links)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o, f[ourNetplan]
+	}
+	want := Net{Addr: "192.168.1.5/24", GW: "192.168.1.1", DNS: "1.1.1.1 9.9.9.9"}
+	c := conf()
+	c.set(e1, want, true)
+	c, s := again(c)
+	if c.get(e1) != want || !c.get(e2).DHCP || c.get(e3).Addr != "10.9.0.2/24" || strings.Contains(s, "en*") {
+		t.Fatal(s)
+	}
+	c.set(e3, Net{Addr: "10.9.0.7/24"}, false)
+	c, s = again(c)
+	for _, x := range []string{"10.9.0.7/24", "10.9.0.3/24", "fd00::2/64", "9000", "10.10.0.0/16", "br5"} {
+		if !strings.Contains(s, x) {
+			t.Fatal(x, s)
+		}
+	}
+	if strings.Contains(s, "10.9.0.2/24") {
+		t.Fatal(s)
+	}
+	c.team("bond0", e1, []*Link{e1, e2}, true)
+	c, s = again(c)
+	b := &Link{name: "bond0", kind: "bond", mac: e1.mac}
+	if c.get(b) != want || c.get(e1) != (Net{}) || c.get(e2) != (Net{}) || !strings.Contains(s, "802.3ad") || !strings.Contains(s, "dhcp6: true") {
+		t.Fatal(s)
+	}
+	c.split(b, e2, []*Link{e1, e2})
+	c, s = again(c)
+	if c.get(e2) != want || c.has(b) || strings.Contains(s, "802.3ad") || c.get(e1) != (Net{}) {
+		t.Fatal(s)
+	}
+}
+
+func TestInterfaces(t *testing.T) {
+	src := `# made by the installer
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+# The primary network interface
+allow-hotplug ens16 ens17
+iface ens16 inet static
+	address 192.168.1.9
+	netmask 255.255.255.0
+	gateway 192.168.1.1
+	# dns-* options are for resolvconf
+	mtu 9000
+	up echo hello
+iface ens16 inet6 auto
+
+# kept as it is
+iface ens17 inet dhcp
+`
+	conf := func(s string) *ifConf {
+		l, err := parseIfaces(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g := writeIfaces(l); g != s {
+			t.Fatalf("changed on its own:\n%s", g)
+		}
+		return &ifConf{at: map[string][]*stanza{ifaceFile: l}}
+	}
+	e1, e2, e3 := &Link{name: "ens16", mac: "52:54:00:00:00:01", main: true}, &Link{name: "ens17"}, &Link{name: "ens18"}
+	c := conf(src)
+	if v := c.get(e1); v.Addr != "192.168.1.9/24" || v.GW != "192.168.1.1" || !c.get(e2).DHCP || c.has(e3) {
+		t.Fatal(v)
+	}
+	want := Net{Addr: "192.168.1.5/24", GW: "192.168.1.1", DNS: "1.1.1.1 9.9.9.9"}
+	c.set(e1, want, true)
+	c.set(e3, Net{Addr: "10.0.9.1/24"}, false)
+	s := writeIfaces(c.at[ifaceFile])
+	c = conf(s)
+	for _, x := range []string{"mtu 9000", "up echo hello", "iface ens16 inet6 auto", "# kept as it is\niface ens17 inet dhcp", "allow-hotplug ens18\niface ens18 inet static", "# made by"} {
+		if !strings.Contains(s, x) {
+			t.Fatal(x, "\n", s)
+		}
+	}
+	if c.get(e1) != want || c.get(e3).Addr != "10.0.9.1/24" || strings.Contains(s, "netmask") {
+		t.Fatal(s)
+	}
+	c.team("bond0", e1, []*Link{e1, e2}, false)
+	s = writeIfaces(c.at[ifaceFile])
+	c = conf(s)
+	b := &Link{name: "bond0", kind: "bond"}
+	if c.get(b) != want || c.has(e1) || c.has(e2) || strings.Contains(s, "allow-hotplug ens1[67]") || !strings.Contains(s, "bond-slaves ens16 ens17") || !strings.Contains(s, "iface bond0 inet6 auto") || !strings.Contains(s, "auto bond0") {
+		t.Fatal(s)
+	}
+	c.split(b, e2, []*Link{e1, e2})
+	s = writeIfaces(c.at[ifaceFile])
+	if c = conf(s); c.get(e2) != want || c.has(b) || strings.Contains(s, "bond") || !strings.Contains(s, "mtu 9000") {
+		t.Fatal(s)
+	}
+	for _, bad := range []string{"iface a inet static \\\n address 1.2.3.4\n", "mapping eth0\n script x\n", "iface a inet static inherits b\n"} {
+		if _, err := parseIfaces(bad); err == nil {
+			t.Error("took", bad)
+		}
 	}
 }

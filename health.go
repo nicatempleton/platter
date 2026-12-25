@@ -372,7 +372,7 @@ func problems(n *NAS) map[string]*Alert {
 		case p.state != "ONLINE":
 			var who []string
 			for _, d := range p.members() {
-				if d.failed() {
+				if d.failed() && d.role != "cache" {
 					who = append(who, d.dev+" ("+d.serial+")")
 				}
 			}
@@ -382,8 +382,15 @@ func problems(n *NAS) map[string]*Alert {
 				det = "Not working: " + strings.Join(who, ", ") + ". "
 				if s := p.spare(); s > 0 {
 					det += "Your files are fine and the pool can lose " + count(s, "more disk", "more disks") + ". "
+				} else if s == 0 && p.job != nil && p.job.kind == "resilver" {
+					det += "Your files are fine. There is no protection left until the new copy is complete. "
 				} else if p.state == "DEGRADED" {
 					det += "Your files are fine, but there is no protection left. "
+				}
+				for _, d := range p.members() {
+					if d.role == "standing in" {
+						det += "The spare " + d.dev + " stands in for it. "
+					}
 				}
 				det += "Open the disk and press r to replace it."
 				dev = strings.SplitN(who[0], " (", 2)[0]
@@ -399,6 +406,9 @@ func problems(n *NAS) map[string]*Alert {
 			o[k] = a
 		}
 	}
+	for k, x := range n.teamTrouble() {
+		o[k] = x
+	}
 	if n.blind != "" && len(n.cfg.Pools) > 0 {
 		o["pools-blind"] = &Alert{Sev: "bad", Text: "ZFS does not answer", Detail: "The state of the pools is unknown: " + oneLine(n.blind) + ". A pool that lost its disks can do this."}
 	}
@@ -411,6 +421,10 @@ func problems(n *NAS) map[string]*Alert {
 		}
 		if e := d.zr + d.zw + d.zc; e > 0 && !d.failed() {
 			add("zfs", "warn", count(e, "ZFS error", "ZFS errors"), fmt.Sprintf("Read %d, write %d, checksum %d. ZFS repaired what it could from the other copies. A loose cable is as likely as a bad disk. Once that is sorted out, open the disk and press c to start counting again.", d.zr, d.zw, d.zc))
+		}
+		if p := n.pool(d.pool); p != nil && d.failed() && (p.state == "ONLINE" || d.role == "cache") {
+			what := map[string]string{"cache": "The pool only gets slower without this read cache.", "spare": "It was the spare, so nothing is lost, but nothing takes over either when a disk dies."}[d.role]
+			add("out", "warn", "stopped working", what+" Open the disk and press o to take it out of "+d.pool+".")
 		}
 		h := d.h
 		if h == nil || d.missing {

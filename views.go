@@ -478,7 +478,7 @@ func (a *App) drawFull(r Area) {
 		p := n.pools[cur]
 		title(p.name)
 		a.poolDetail(det, p)
-		a.keys(db, []hint{{"s", "scrub"}, {"a", "add disks"}, {"n", "new pool"}, {"i", "import"}, {"c", "clear errors"}, {"x", "destroy"}})
+		a.keys(db, []hint{{"s", "scrub"}, {"a", "add disks"}, {"e", "spare, cache, log"}, {"n", "new pool"}, {"i", "import"}, {"c", "clear errors"}, {"x", "destroy"}})
 	case pDisks:
 		// Disks are found, not created, so replace the "n new" tag.
 		tag(lb, fmt.Sprintf("%d found", count), t.fg, t.panel[id])
@@ -495,7 +495,7 @@ func (a *App) drawFull(r Area) {
 		title(h)
 		tag(db, d.status(), a.statusColor(d.status()), t.panel[id])
 		a.diskDetail(det, d)
-		a.keys(db, []hint{{"t", "test"}, {"l", "blink light"}, {"r", "replace"}, {"h", "next graph"}, {"c", "clear errors"}, {"x", "erase"}})
+		a.keys(db, []hint{{"t", "test"}, {"l", "blink light"}, {"r", "replace"}, {"o", "take out"}, {"h", "next graph"}, {"c", "clear errors"}, {"x", "erase"}})
 	case pShares:
 		if count == 0 {
 			in.text(0, 0, "No shares yet. Press n to make one.", t.dim)

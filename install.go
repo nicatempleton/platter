@@ -68,6 +68,26 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 `,
+	"platter-updates.service": `[Unit]
+Description=Platter: look for system updates
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/platter updates
+`,
+	"platter-updates.timer": `[Unit]
+Description=Platter: look for system updates once a day
+
+[Timer]
+OnCalendar=*-*-* 08:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`,
 	// Pools on disks that need the network, or that are slow to appear, miss
 	// the normal ZFS import. This picks them up before anything is shared, and
 	// lets go of them again before the network goes away.
@@ -193,7 +213,7 @@ func install() error {
 		file("/etc/zfs/zed.d/resilver_finish-platter.sh", "#!/bin/sh\nexec systemctl start --no-block platter-check.service\n", 0755),
 		cmd("systemctl", "daemon-reload"),
 		cmd("systemctl", "start", "zfs.target"),
-		cmd("systemctl", "enable", "--now", "zfs-zed", "platter-boot.service", "platter-check.timer", "platter-space.timer", "platter-snapshots.timer"),
+		cmd("systemctl", "enable", "--now", "zfs-zed", "platter-boot.service", "platter-check.timer", "platter-space.timer", "platter-snapshots.timer", "platter-updates.timer"),
 		// Platter reads SMART itself, and nobody needs NetBIOS or Active Directory.
 		try("systemctl", "disable", "--now", "smartmontools", "nmbd", "winbind"),
 		try("systemctl", "disable", "rpcbind.socket", "rpcbind.service"), // the NFS server starts it when needed

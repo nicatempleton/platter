@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -60,6 +59,8 @@ func (a *App) fullKey(k string) {
 			a.scrub(p)
 		case "a":
 			a.growPool(p)
+		case "e":
+			a.extras(p)
 		case "c":
 			a.clearErrors(p, "")
 		case "x":
@@ -83,6 +84,8 @@ func (a *App) fullKey(k string) {
 			}
 		case "r":
 			a.replace(d)
+		case "o":
+			a.takeOut(d)
 		case "x":
 			a.erase(d)
 		case "h":
@@ -524,6 +527,192 @@ func (a *App) growPool(p *Pool) {
 		}})
 }
 
+var extraKinds = []struct{ role, label, about string }{
+	{"spare", "spare", "It waits, and takes the place of a disk that dies by itself. One spare helps every group in the pool."},
+	{"cache", "read cache", "Files that are read often come from here once they no longer fit in memory. If it dies, nothing is lost. More memory helps more."},
+	{"log", "write log", "Makes writes faster that have to be safe before the program goes on: NFS, databases and some VMs. Ordinary SMB copies do not get faster."},
+}
+
+// extras adds disks that hold no part of the data itself.
+func (a *App) extras(p *Pool) {
+	if p.state != "ONLINE" && p.state != "DEGRADED" {
+		a.say("Fix %s first, it is %s", p.name, strings.ToLower(p.state))
+		return
+	}
+	ds, labels := a.unused()
+	if len(ds) == 0 {
+		a.noDisks()
+		return
+	}
+	least, most := 0.0, 0.0
+	for _, v := range p.vital() {
+		for _, d := range v.disks {
+			if least == 0 || d.bytes > 0 && d.bytes < least {
+				least = d.bytes
+			}
+			most = max(most, d.bytes)
+		}
+	}
+	picked := func(f *Form) (o []*Disk) {
+		for i, on := range f.get("Disks").on {
+			if on {
+				o = append(o, ds[i])
+			}
+		}
+		return
+	}
+	var kinds []string
+	for _, k := range extraKinds {
+		kinds = append(kinds, k.label)
+	}
+	wrong := func(f *Form) string {
+		k, l := extraKinds[f.get("Add a").sel], picked(f)
+		switch {
+		case len(l) == 0:
+			return "Pick a disk"
+		case k.role == "log" && len(l) > 2:
+			return "One disk, or two for a mirrored log"
+		case k.role == "spare" && p.spare() < 0:
+			return "Fix " + p.name + " first"
+		case k.role == "spare" && single(p):
+			return p.name + " has no copies to rebuild from, so a spare cannot help it"
+		}
+		for _, d := range l {
+			if k.role == "spare" && d.bytes < least*.999 {
+				return d.dev + " is smaller than the disks in " + p.name + ", so it could not take over"
+			}
+		}
+		return ""
+	}
+	a.push(&Form{title: "Help for " + p.name, button: "continue",
+		fields: []*Field{{label: "Add a", kind: kChoice, opts: kinds}, {label: "Disks", kind: kMulti, opts: labels, on: make([]bool, len(ds))}},
+		note: func(f *Form) string {
+			k, l := extraKinds[f.get("Add a").sel], picked(f)
+			s := k.about
+			if k.role == "log" {
+				if len(l) == 2 {
+					s += " Two disks keep a copy of each other."
+				} else {
+					s += " It only needs a few GB. With one disk, the last seconds are lost if it dies in the same moment as the power."
+				}
+			}
+			for _, d := range l {
+				if k.role != "spare" && !d.ssd {
+					s += " " + d.dev + " is a spinning disk, which makes things slower, not faster."
+					break
+				}
+				if k.role == "spare" && d.bytes < most*.999 && d.bytes >= least*.999 {
+					s += " " + d.dev + " is too small to take over from the bigger disks in " + p.name + "."
+					break
+				}
+			}
+			return s + " You can take it out again later."
+		},
+		submit: func(f *Form) string {
+			if e := wrong(f); e != "" {
+				return e
+			}
+			k, l := extraKinds[f.get("Add a").sel], picked(f)
+			argv := []string{"zpool", "add"}
+			if out, err := read("zpool", "get", "-Hp", "-o", "value", "ashift", p.name); err == nil && k.role == "log" {
+				if n, _ := strconv.Atoi(strings.TrimSpace(string(out))); n > 0 {
+					argv = append(argv, "-o", "ashift="+strconv.Itoa(n))
+				}
+			}
+			argv = append(argv, p.name, k.role)
+			if k.role == "log" && len(l) == 2 {
+				argv = append(argv, "mirror")
+			}
+			var plan []Step
+			var devs []string
+			for _, d := range l {
+				plan = append(plan, blank(d))
+				argv = append(argv, d.id)
+				devs = append(devs, d.dev)
+			}
+			plan = append(plan, cmd(argv...))
+			names := strings.Join(devs, " and ")
+			a.pop()
+			a.push(&Confirm{title: "Use " + names + " as " + k.label + " for " + p.name + "?", text: []string{"Uses all of " + names + "."}, cmds: show(plan),
+				yes: func() { a.run(plan, p.name+" now has a "+k.label+" on "+names, nil) }})
+			return ""
+		}})
+}
+
+// single says if a pool keeps no copies at all.
+func single(p *Pool) bool {
+	for _, v := range p.vital() {
+		if v.kind != "disk" && v.kind != "file" {
+			return false
+		}
+	}
+	return true
+}
+
+// takeOut removes a disk the pool can do without: a spare, cache or log, or a
+// dead disk whose place a spare has taken.
+func (a *App) takeOut(d *Disk) {
+	p := a.n.pool(d.pool)
+	if p == nil {
+		a.say("%s is not in a pool", d.dev)
+		return
+	}
+	var v *Vdev
+	for _, x := range p.vdevs {
+		for _, o := range x.disks {
+			if o == d {
+				v = x
+			}
+		}
+	}
+	var plan []Step
+	out := []*Disk{d}
+	text := ""
+	switch {
+	case v == nil:
+		return
+	case d.covered:
+		plan = []Step{cmd("zpool", "detach", p.name, d.guid)}
+		text = "The spare that stands in for it takes its place for good. " + p.name + " then has one spare less."
+		out = nil
+	case d.role == "standing in":
+		for _, o := range v.disks {
+			if o.failed() && o.covered {
+				a.say("%s stands in for a dead disk. Replace %s with r, and it goes back to waiting", d.dev, o.dev)
+				return
+			}
+		}
+		a.say("%s stands in for another disk, it cannot go now", d.dev)
+		return
+	case d.role == "log":
+		what := d.guid
+		if v.kind == "mirror" {
+			what, out = v.name, v.disks
+		}
+		plan = []Step{cmd("zpool", "remove", p.name, what)}
+		text = p.name + " goes on without a write log. Nothing is lost."
+	case d.role == "cache" || d.role == "spare":
+		plan = []Step{cmd("zpool", "remove", p.name, d.guid)}
+		text = p.name + " goes on without it. Nothing is lost."
+	default:
+		a.say("%s holds part of %s. To swap it for another disk, press r", d.dev, p.name)
+		return
+	}
+	var devs []string
+	for _, o := range out {
+		devs = append(devs, o.dev)
+		if !o.missing && !o.failed() {
+			plan = append(plan, wipe(o))
+		}
+	}
+	names := strings.Join(devs, " and ")
+	if names == "" {
+		names = d.dev
+	}
+	a.push(&Confirm{title: "Take " + names + " out of " + p.name + "?", text: []string{text}, cmds: show(plan),
+		yes: func() { a.run(plan, names+" is out of "+p.name, nil) }})
+}
+
 var layouts = []string{"mirror", "raidz1", "raidz2", "raidz3", "single"}
 var leastDisks = map[string]int{"mirror": 2, "raidz1": 3, "raidz2": 4, "raidz3": 5, "single": 1}
 
@@ -863,6 +1052,10 @@ func (a *App) replace(d *Disk) {
 		a.say("%s is not in a pool", d.dev)
 		return
 	}
+	if d.role == "cache" || d.role == "spare" || d.role == "standing in" {
+		a.say("Press o to take %s out, then add another from the pool with e", d.dev)
+		return
+	}
 	if p.job != nil && p.job.kind != "scrub" {
 		a.say("Wait for the %s on %s to finish", p.job.kind, p.name)
 		return
@@ -1102,6 +1295,14 @@ func (a *App) editShare(s *Share) {
 		a.say("%s is not here, so there is nothing to edit", s.name)
 		return
 	}
+	if who := n.cfg.homeOf(s.path); who != "" {
+		if n.cfg.person(who) {
+			a.push(a.homeForm(who))
+		} else {
+			a.say("%s is gone. Add them again to give it back, or press d to delete it", who)
+		}
+		return
+	}
 	if !safePath.MatchString(s.path) || strings.Contains(s.path, "..") {
 		a.say("Platter cannot share a folder with that name")
 		return
@@ -1184,15 +1385,7 @@ func (a *App) editShare(s *Share) {
 		var plan []Step
 		text := ""
 		if (o.SMB || o.NFS) && !o.KeepPerms && !ownedByUs(s.mount) {
-			// Folders from TrueNAS can have Windows style permissions that refuse chmod.
-			if out, err := read("zfs", "list", "-H", "-r", "-t", "filesystem", "-o", "name,aclmode", s.path); err == nil {
-				for _, l := range strings.Split(string(out), "\n") {
-					if f := strings.Split(l, "\t"); len(f) == 2 && f[1] != "discard" {
-						plan = append(plan, cmd("zfs", "set", "aclmode=discard", f[0]))
-					}
-				}
-			}
-			plan = append(plan, slow("chown", "-R", owner+":"+owner, s.mount), slow("chmod", "-R", "u+rwX", s.mount))
+			plan = append(plan, takeOver(s.path, s.mount)...)
 			text = "The files in here belong to other accounts, so they are handed to Platter first. That forgets who owned them. To keep the owners, use NFS with Linux perms on."
 		}
 		plan = append(plan, publish(c)...)
@@ -1203,6 +1396,19 @@ func (a *App) editShare(s *Share) {
 		a.confirmSave(o.Name, plan, text, fresh)
 		return ""
 	}})
+}
+
+// takeOver hands everything in a folder to Platter.
+func takeOver(ds, mount string) (plan []Step) {
+	// Folders from TrueNAS can have Windows style permissions that refuse chmod.
+	if out, err := read("zfs", "list", "-H", "-r", "-t", "filesystem", "-o", "name,aclmode", ds); err == nil {
+		for _, l := range strings.Split(string(out), "\n") {
+			if f := strings.Split(l, "\t"); len(f) == 2 && f[1] != "discard" {
+				plan = append(plan, cmd("zfs", "set", "aclmode=discard", f[0]))
+			}
+		}
+	}
+	return append(plan, slow("chown", "-R", owner+":"+owner, mount), slow("chmod", "-R", "u+rwX", mount))
 }
 
 func ownedByUs(path string) bool {
@@ -1270,61 +1476,6 @@ func (a *App) deleteShare(s *Share) {
 			text: []string{fmt.Sprintf("Removes %s of data and %s. There is no undo.", size(s.used), count(len(n.snaps[s.path]), "snapshot", "snapshots")) + stop},
 			cmds: show(plan), yes: func() { a.run(plan, s.name+" is gone", nil) }})
 	})
-}
-
-// ---- People ----
-
-func (a *App) peopleMenu() {
-	n := a.n
-	var it []item
-	for _, p := range n.cfg.People {
-		c := 0
-		for _, s := range n.cfg.Shares {
-			if s.SMB && s.Access[p.Name] > 0 {
-				c++
-			}
-		}
-		it = append(it, item{p.Name, "can use " + count(c, "share", "shares"), func() {
-			a.push(&Menu{title: p.Name, items: []item{
-				{"New password", "", func() { a.password(p.Name) }},
-				{"Remove", "their access goes, the files stay", func() {
-					plan := dropPerson(a.n.cfg.clone(), p.Name)
-					a.push(&Confirm{title: "Remove " + p.Name + "?", danger: true, text: []string{"They lose access to every share. No files are deleted."},
-						cmds: show(plan), yes: func() { a.run(plan, p.Name+" is gone", nil) }})
-				}},
-			}})
-		}})
-	}
-	it = append(it, item{"Add someone", "a name and a password, nothing else", func() {
-		a.push(&Form{title: "Add someone", button: "add", fields: []*Field{{label: "Name", kind: kText}, {label: "Password", kind: kText, secret: true}},
-			note: func(*Form) string {
-				return "They start with no access. Give them some from each share. They can use shares but not log in to this server."
-			},
-			submit: func(f *Form) string {
-				name, pass := f.get("Name").text, f.get("Password").text
-				if !goodName.MatchString(name) || name == "guests" || name == owner {
-					return nameHelp
-				}
-				if a.n.cfg.person(name) {
-					return name + " is already here"
-				}
-				if u, err := user.Lookup(name); err == nil {
-					if id, _ := strconv.Atoi(u.Uid); id < 1000 || id >= 60000 {
-						return "This server uses that name itself"
-					}
-				} else if _, err := user.LookupGroup(name); err == nil {
-					return "This server uses that name itself"
-				}
-				if !plainText.MatchString(pass) {
-					return "They need a password"
-				}
-				plan := addPerson(a.n.cfg.clone(), name, pass)
-				a.pop()
-				a.run(plan, name+" added", nil)
-				return ""
-			}})
-	}})
-	a.push(&Menu{title: "People", items: it})
 }
 
 func (a *App) password(p string) {
@@ -1395,54 +1546,33 @@ func (a *App) deliveryForm() *Form {
 		}}
 }
 
-func (a *App) system() *Form {
+func (a *App) rename() *Form {
 	n := a.n
-	from := 0
-	if n.net4.DHCP {
-		from = 1
-	}
-	fixed := func(f *Form) bool { return f.get("Network").sel == 0 }
-	can := netSupported() && oneCard(n.iface)
-	yes := func(*Form) bool { return can }
-	return &Form{title: "This server", button: "continue", fields: []*Field{
-		{label: "Name", kind: kText, text: n.host},
-		{label: "Network", kind: kChoice, opts: []string{"fixed address", "DHCP"}, sel: from, show: yes},
-		{label: "Address", kind: kText, text: n.net4.Addr, show: func(f *Form) bool { return can && fixed(f) }},
-		{label: "Gateway", kind: kText, text: n.net4.GW, show: func(f *Form) bool { return can && fixed(f) }},
-		{label: "DNS", kind: kText, text: n.net4.DNS, show: func(f *Form) bool { return can && fixed(f) }},
-	}, note: func(*Form) string {
-		if !can {
-			if netSupported() {
-				return "This server has more than one network connection, or a bridge or a bond. Platter would lose part of that, so change it by hand in " + netplanDir + "."
-			}
-			return "This server does not use netplan, so Platter cannot change its network yet."
-		}
-		return "Network changes undo themselves unless you confirm them, so a typo can't lock you out."
-	}, submit: func(f *Form) string {
+	return &Form{title: "This server's name", button: "continue", fields: []*Field{{label: "Name", kind: kText, text: n.host}}, submit: func(f *Form) string {
 		name := f.get("Name").text
 		if !goodHost.MatchString(name) {
 			return nameHelp
 		}
-		v := Net{DHCP: !fixed(f), Addr: strings.TrimSpace(f.get("Address").text), GW: strings.TrimSpace(f.get("Gateway").text), DNS: strings.Join(splitList(f.get("DNS").text), " ")}
-		moved := can && (v.DHCP != n.net4.DHCP || !v.DHCP && v != n.net4)
-		if e := checkNet(v); moved && e != "" {
-			return e
-		}
-		if moved && name != n.host {
-			return "Change the name and the network one at a time"
-		}
 		a.pop()
-		switch {
-		case moved:
-			a.changeNet(v)
-		case name != n.host:
-			plan := renamePlan(n.host, name)
-			a.push(&Confirm{title: "Call this server " + name + "?", text: []string{"SMB addresses change with it. iSCSI targets keep the name they were made with."}, cmds: show(plan),
-				yes: func() { a.run(plan, "This server is now "+name, nil) }})
-		default:
+		if name == n.host {
 			a.say("Nothing changed")
+			return ""
 		}
+		plan := renamePlan(n.host, name)
+		a.push(&Confirm{title: "Call this server " + name + "?", text: []string{"SMB addresses change with it. iSCSI targets keep the name they were made with."}, cmds: show(plan),
+			yes: func() { a.run(plan, "This server is now "+name, nil) }})
 		return ""
+	}}
+}
+
+func (a *App) system() *Menu {
+	return &Menu{title: "This server", items: []item{
+		{"Name", a.n.host, func() { a.push(a.rename()) }},
+		{"Network", a.netText(), a.network},
+		{"Updates", a.updatesText(), a.updatesMenu},
+		{"SSH", "passwords and keys", a.sshMenu},
+		{"Restart", "", func() { a.power(false) }},
+		{"Shut down", "", func() { a.power(true) }},
 	}}
 }
 
@@ -1462,7 +1592,7 @@ func (a *App) menu() *Menu {
 		}},
 		{"People", "who can log in to shares", a.peopleMenu},
 		{"Alerts", "going to " + a.deliveryText(), func() { a.push(a.deliveryForm()) }},
-		{"This server", "name and network", func() { a.push(a.system()) }},
+		{"This server", "name, network, updates, SSH, restart", func() { a.push(a.system()) }},
 		{"What Platter has run", "every change it made, newest last", a.showLog},
 		{"Quit to shell", "", a.leave},
 	}}

@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -185,7 +186,7 @@ func setup(t *testing.T) *rig {
 			t.Fatalf("%s is not a rig disk", d.serial)
 		}
 	}
-	if c < 6 {
+	if c < 6 && os.Getenv("OP") == "" || c == 0 {
 		t.Fatal("this is not the rig")
 	}
 	a := newApp(n)
@@ -672,7 +673,7 @@ func takeDown(r *rig) {
 	r.sh("! systemctl is-active smbd")
 	r.home("4")
 	for range 2 {
-		r.keys("p", "enter", "down", "enter", "enter")
+		r.keys("p", "enter", "down", "down", "enter", "enter")
 		r.clean()
 	}
 	if len(r.a.n.cfg.People) != 0 {
@@ -1132,7 +1133,7 @@ func TestRigMove(t *testing.T) {
 	})
 	r.home("4")
 	for range 2 {
-		r.keys("p", "enter", "down", "enter", "enter")
+		r.keys("p", "enter", "down", "down", "enter", "enter")
 		r.clean()
 	}
 }
@@ -1255,6 +1256,509 @@ func TestRigOdd(t *testing.T) {
 	}
 }
 
+// TestRigExtras adds a spare, a cache and a mirrored log, lets a disk die, and
+// follows it through until everything is taken out again.
+func TestRigExtras(t *testing.T) {
+	r := setup(t)
+	r.home("1")
+	r.keys("n", "'tank")
+	r.pickDisks("RIG0001", "RIG0002")
+	r.keys("enter", "'tank", "enter")
+	r.clean()
+	r.sh("head -c 1200M /dev/urandom > /tank/f; sync; sha256sum /tank/f > /tmp/f.sum")
+	extra := func(kind int, disks ...string) {
+		t.Helper()
+		r.home("1")
+		r.keys("e")
+		r.form().get("Add a").sel = kind
+		r.pickDisks(disks...)
+		r.keys("enter", "enter")
+		r.clean()
+	}
+	pool := func() *Pool { r.refresh(); return r.a.n.pool("tank") }
+	extra(0, "RIG0003")
+	extra(1, "RIG0004")
+	extra(2, "RIG0005", "RIG0006")
+	p := pool()
+	r.home("1")
+	t.Log("\n" + r.screen())
+	if p.layout() != "mirror" || p.spare() != 1 || len(p.members()) != 6 || r.bySerial("RIG0003").status() != "SPARE" || r.bySerial("RIG0004").status() != "OK" || r.bySerial("RIG0004").role != "cache" {
+		t.Fatal(p.layout(), p.spare(), len(p.members()))
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range loadAlerts() {
+		if a.Sev != "info" {
+			t.Errorf("alert about nothing: %s", a.Text)
+		}
+	}
+	take := func(s string) {
+		t.Helper()
+		r.home("3")
+		r.sel(pDisks, s)
+		r.keys("o")
+		t.Log("\n" + r.screen())
+		r.keys("enter")
+		r.clean()
+	}
+	r.home("3")
+	r.sel(pDisks, "RIG0001")
+	r.keys("o") // holds data, so this has to be refused
+	r.clean()
+	if !strings.Contains(r.a.toast, "holds part of tank") {
+		t.Fatal(r.a.toast)
+	}
+
+	die := func(s string) { r.sh("echo 1 > /sys/block/%s/device/delete", r.bySerial(s).dev) }
+	back := func() {
+		r.sh("for h in /sys/class/scsi_host/host*/scan; do echo '- - -' > $h; done; udevadm settle; sleep 1")
+	}
+	wait := func(what string, ok func(p *Pool) bool) {
+		t.Helper()
+		for i := 0; i < 60; i++ {
+			if p := pool(); p != nil && ok(p) {
+				t.Log(what, "after", i/2, "s")
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		t.Fatalf("never: %s\n%s", what, r.sh("zpool status tank"))
+	}
+	die("RIG0002")
+	wait("the spare took over", func(p *Pool) bool { return p.state == "DEGRADED" && p.job == nil && p.spare() == 1 })
+	p = pool()
+	r.home("1")
+	t.Log("\n" + r.screen())
+	if len(p.members()) != 6 {
+		t.Fatal("counted twice")
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range loadAlerts() {
+		if a.Text == "tank is degraded" {
+			found = true
+			t.Log(a.Detail)
+			if !strings.Contains(a.Detail, "stands in for it") {
+				t.Error("does not mention the spare")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no alert")
+	}
+	// Make the spare a full member, without the dead disk.
+	r.home("3")
+	for i, d := range r.a.n.disks {
+		if d.covered {
+			r.a.cur[pDisks] = i
+		}
+	}
+	r.keys("o", "enter")
+	r.clean()
+	if p = pool(); p.state != "ONLINE" || p.spare() != 1 || r.bySerial("RIG0003").role != "" {
+		t.Fatal(p.state, p.spare(), r.bySerial("RIG0003").role)
+	}
+	// The old one comes back, is erased and becomes the spare.
+	back()
+	r.home("3")
+	r.sel(pDisks, "RIG0002")
+	if h := r.a.n.disks[r.a.cur[pDisks]]; h.holds != "" {
+		r.keys("x", "'"+h.dev, "enter")
+		r.clean()
+	}
+	extra(0, "RIG0002")
+	die("RIG0003")
+	wait("the spare took over again", func(p *Pool) bool { return p.state == "DEGRADED" && p.job == nil && p.spare() == 1 })
+	// This time the disk comes back by itself, and the spare goes back to waiting.
+	back()
+	r.sh("zpool online tank %s || true", "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_RIG0003-part1")
+	wait("the spare is waiting again", func(p *Pool) bool { return p.state == "ONLINE" && r.bySerial("RIG0002").status() == "SPARE" })
+
+	// A cache that dies hurts nobody.
+	r.sh("head -c 20M /tank/f > /dev/null")
+	die("RIG0004")
+	r.sh("cat /tank/f | sha256sum | cut -c1-64 | grep -q $(cut -c1-64 /tmp/f.sum); zpool scrub -w tank; zpool status tank")
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	t.Log(r.sh("zpool status tank"))
+	for _, a := range loadAlerts()[:3] {
+		t.Log(a.Sev, a.Text, a.Detail)
+	}
+	r.home("3")
+	gone := false
+	for i, d := range r.a.n.disks {
+		if d.role == "cache" {
+			r.a.cur[pDisks], gone = i, true
+			t.Log(d.dev, d.zstate, d.status())
+		}
+	}
+	if !gone {
+		t.Fatal("where is the cache")
+	}
+	r.keys("o", "enter")
+	r.clean()
+	take("RIG0002")
+	take("RIG0005")
+	back()
+	p = pool()
+	if len(p.members()) != 2 || p.state != "ONLINE" {
+		t.Fatal(r.sh("zpool status tank"))
+	}
+	for _, s := range []string{"RIG0002", "RIG0005", "RIG0006"} {
+		if st := r.bySerial(s).status(); st != "UNUSED" {
+			t.Error(s, st, r.bySerial(s).holds)
+		}
+	}
+	r.sh("sha256sum -c /tmp/f.sum")
+	extra(1, "RIG0005")
+	extra(2, "RIG0006")
+	r.home("1")
+	r.keys("x", "enter", "'tank", "enter")
+	r.clean()
+	for _, s := range []string{"RIG0001", "RIG0003", "RIG0005", "RIG0006"} {
+		if st := r.bySerial(s).status(); st != "UNUSED" {
+			t.Error(s, st, r.bySerial(s).holds)
+		}
+	}
+}
+
+// TestRigServer installs an update from a repository of its own, survives a
+// kernel without ZFS, and changes who gets in over SSH.
+func TestRigServer(t *testing.T) {
+	r := setup(t)
+	r.sh(`rm -rf /srv/apt; mkdir -p /srv/apt; cd /srv/apt; for v in 1 2; do mkdir -p p$v/DEBIAN; printf 'Package: platter-test\nVersion: %%s\nArchitecture: all\nMaintainer: x <x@example.com>\nDescription: x\n' $v > p$v/DEBIAN/control; dpkg-deb -b p$v platter-test_$v.deb; done >/dev/null
+dpkg -i platter-test_1.deb; rm platter-test_1.deb; rm -rf p1 p2
+printf 'Package: platter-test\nVersion: 2\nArchitecture: all\nMaintainer: x <x@example.com>\nDescription: x\nFilename: ./platter-test_2.deb\nSize: %%s\nSHA256: %%s\n' $(stat -c %%s platter-test_2.deb) $(sha256sum platter-test_2.deb | cut -c1-64) > Packages
+echo 'deb [trusted=yes] file:/srv/apt ./' > /etc/apt/sources.list.d/rig.list`)
+	defer r.sh("rm -rf /srv/apt /etc/apt/sources.list.d/rig.list /boot/vmlinuz-99.9.9; dpkg -P platter-test")
+	os.Remove(updatesPath)
+	if err := updates(); err != nil {
+		t.Fatal(err)
+	}
+	var f UpdateFile
+	loadJSON(updatesPath, &f)
+	t.Logf("%+v", f)
+	if len(f.List) != 1 || f.NoZFS != "" || f.Restart != "" {
+		t.Fatal("wrong")
+	}
+	if a := loadAlerts(); len(a) == 0 || a[0].Text != "1 update is waiting" {
+		t.Fatal("no alert")
+	}
+	look := func() {
+		r.home("1")
+		r.a.updatesMenu()
+		r.keys("enter")
+		t.Log("\n" + r.screen())
+	}
+	look()
+	r.keys("enter")
+	r.clean()
+	if v := strings.TrimSpace(r.sh("dpkg-query -W -f '${Version}' platter-test")); v != "2" {
+		t.Fatal(v)
+	}
+	look()
+	r.clean()
+	if !strings.HasPrefix(r.a.toast, "Everything is up to date") {
+		t.Fatal(r.a.toast)
+	}
+	// A kernel that ZFS cannot be built for.
+	r.sh("touch /boot/vmlinuz-99.9.9")
+	look()
+	r.keys("enter")
+	t.Log("\n" + r.screen())
+	if s := r.screen(); !strings.Contains(s, "do NOT restart") {
+		t.Fatal("no warning")
+	}
+	r.a.over = nil
+	r.a.power(false)
+	t.Log("\n" + r.screen())
+	if s := r.screen(); !strings.Contains(s, "NO POOL WOULD COME UP") {
+		t.Fatal("no warning before a restart")
+	}
+	r.a.over = nil
+	if err := updates(); err != nil {
+		t.Fatal(err)
+	}
+	if a := loadAlerts(); a[0].Sev != "bad" {
+		t.Fatal(a[0])
+	}
+	r.sh("rm /boot/vmlinuz-99.9.9")
+	auto := autoUpdates()
+	r.a.autoUpdate(!auto)
+	r.keys("enter")
+	r.clean()
+	if autoUpdates() == auto {
+		t.Fatal("did not change")
+	}
+	r.a.autoUpdate(auto)
+	r.keys("enter")
+	r.clean()
+
+	// SSH. bob may use sudo and has a password.
+	r.sh("useradd -m -s /bin/bash bob; echo bob:pw1 | chpasswd; echo 'bob ALL=(ALL) ALL' > /etc/sudoers.d/bob; rm -f /tmp/k /tmp/k.pub; ssh-keygen -q -t ed25519 -N '' -C 'bob at desk' -f /tmp/k; printf '#!/bin/sh\\necho pw1\\n' > /tmp/ask; chmod 755 /tmp/ask")
+	defer r.sh("pkill -u bob; sleep .3; userdel -r bob; rm -f /etc/sudoers.d/bob /tmp/k /tmp/k.pub /tmp/ask")
+	pass := func() bool {
+		return exec.Command("sh", "-c", "SSH_ASKPASS=/tmp/ask SSH_ASKPASS_REQUIRE=force ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 bob@127.0.0.1 true").Run() == nil
+	}
+	key := func() bool {
+		return exec.Command("ssh", "-i", "/tmp/k", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "bob@127.0.0.1", "true").Run() == nil
+	}
+	ssh := func() *SSH {
+		s, err := readSSH()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	bob := func(s *SSH) *Login {
+		for _, l := range s.logins {
+			if l.name == "bob" {
+				return l
+			}
+		}
+		t.Fatal("where is bob")
+		return nil
+	}
+	set := func(pw bool, root int) {
+		t.Helper()
+		r.home("1")
+		r.a.push(r.a.sshForm(ssh()))
+		r.form().get("Passwords").on[0], r.form().get("Root may log in").sel = pw, root
+		r.keys("enter")
+		t.Log("\n" + r.screen())
+		r.keys("enter")
+	}
+	defer r.sh("rm -f " + sshConf + "; systemctl reload ssh")
+	t.Log(ssh().waysIn())
+	if pass() {
+		t.Fatal("passwords should start off")
+	}
+	set(true, 1)
+	r.clean()
+	if !pass() || len(ssh().waysIn()) != 2 {
+		t.Fatal("password does not work", ssh().waysIn())
+	}
+	r.a.push(r.a.keyForm(bob(ssh())))
+	for _, bad := range []string{"", "hello", "ssh-ed25519 AAAA", "-----BEGIN OPENSSH PRIVATE KEY-----"} {
+		r.form().get("Public key").text = bad
+		r.keys("enter")
+		if r.form().err == "" {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+	r.form().get("Public key").text = r.sh("cat /tmp/k.pub")
+	r.keys("enter", "enter")
+	r.clean()
+	if k := bob(ssh()).keys; len(k) != 1 || k[0].used || k[0].note != "bob at desk" {
+		t.Fatalf("%+v", k)
+	}
+	if !key() || !bob(ssh()).keys[0].used {
+		t.Fatal("the key does not work")
+	}
+	set(false, 0)
+	r.clean()
+	if s := ssh(); pass() || !key() || s.root != "no" || s.password {
+		t.Fatalf("%+v", s)
+	}
+	r.a.sshMenu()
+	t.Log("\n" + r.screen())
+	r.a.over = nil
+	r.a.keysMenu(ssh(), bob(ssh()))
+	t.Log("\n" + r.screen())
+	r.keys("enter", "enter")
+	r.clean()
+	if key() || len(bob(ssh()).keys) != 0 {
+		t.Fatal("still gets in")
+	}
+	// The last way in stays.
+	s := ssh()
+	for _, l := range s.logins {
+		if l.name == "admin" {
+			r.a.dropKey(s, l, 0)
+		}
+	}
+	if len(r.a.over) > 0 || !strings.Contains(r.a.toast, "last sure way in") {
+		t.Fatal("would lock everybody out")
+	}
+	// Something else in /etc/ssh wins: nothing changes.
+	r.sh("echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/00-x.conf")
+	defer os.Remove("/etc/ssh/sshd_config.d/00-x.conf")
+	was := readRaw(sshConf)
+	set(true, 0)
+	if !strings.Contains(r.screen(), "Nothing changed") || readRaw(sshConf) != was {
+		t.Fatal(r.screen())
+	}
+	r.a.over = nil
+}
+
+// TestRigHomes goes through home folders: made, private, limited, unticked,
+// ticked again, their owner removed and added again, and deleted.
+func TestRigHomes(t *testing.T) {
+	r := setup(t)
+	r.home("1")
+	r.keys("n", "'tank")
+	r.pickDisks("RIG0001", "RIG0002")
+	r.keys("enter", "'tank", "enter")
+	r.clean()
+	add := func(name string, home bool) {
+		t.Helper()
+		r.home("4")
+		r.a.peopleMenu()
+		r.a.over[0].(*Menu).items[len(r.a.n.cfg.People)].do()
+		r.a.over = r.a.over[len(r.a.over)-1:]
+		f := r.form()
+		f.get("Name").text, f.get("Password").text = name, "pw-"+name
+		f.get(homeBox).on[0] = home
+		r.keys("enter")
+	}
+	smb := func(who, share, c string) (string, bool) {
+		out, err := exec.Command("smbclient", "//127.0.0.1/"+share, "-U", who+"%pw-"+who, "-c", c).CombinedOutput()
+		return string(out), err == nil
+	}
+	must := func(who, share, c string) {
+		t.Helper()
+		if o, ok := smb(who, share, c); !ok {
+			t.Fatalf("%s on %s: %s", who, share, o)
+		}
+	}
+	mustNot := func(who, share, c string) {
+		t.Helper()
+		if o, ok := smb(who, share, c); ok {
+			t.Fatalf("%s got into %s: %s", who, share, o)
+		}
+	}
+	box := func(who string, on bool, limit string) {
+		t.Helper()
+		r.home("4")
+		r.a.push(r.a.homeForm(who))
+		f := r.form()
+		f.get(homeBox).on[0], f.get("Limit in GB").text = on, limit
+		r.keys("enter")
+		t.Log("\n" + r.screen())
+		r.keys("enter")
+		r.clean()
+	}
+	add("ann", true)
+	r.clean()
+	add("ben", true)
+	r.clean()
+	add("cat", false)
+	r.clean()
+	r.sh("echo secret > /tmp/s; head -c 30M /dev/urandom > /tmp/big")
+	must("ann", "ann", "put /tmp/s s; mkdir d; ls")
+	must("ben", "ben", "put /tmp/s s")
+	for _, x := range [][2]string{{"ann", "ben"}, {"ben", "ann"}, {"cat", "ann"}} {
+		mustNot(x[0], x[1], "ls")
+	}
+	if out, _ := exec.Command("smbclient", "-L", "127.0.0.1", "-U", "ann%pw-ann").CombinedOutput(); !strings.Contains(string(out), "ann ") || strings.Contains(string(out), "ben") {
+		t.Fatalf("ann sees:\n%s", out)
+	}
+	if out, _ := exec.Command("smbclient", "-L", "127.0.0.1", "-N").CombinedOutput(); strings.Contains(string(out), "ann ") {
+		t.Fatalf("a stranger sees:\n%s", out)
+	}
+	if m := strings.TrimSpace(r.sh("stat -c %%a:%%U /tank/homes/ann")); m != "700:platter" {
+		t.Fatal(m)
+	}
+	r.home("4")
+	t.Log("\n" + r.screen())
+	if len(r.a.n.shares) != 2 {
+		t.Fatal("the folder around them should not show")
+	}
+
+	box("cat", true, "")
+	must("cat", "cat", "put /tmp/s s")
+	r.sh("zfs set refquota=10M tank/homes/cat")
+	mustNot("cat", "cat", "put /tmp/big big")
+	box("cat", true, "2")
+	must("cat", "cat", "put /tmp/big big")
+	if v := strings.TrimSpace(r.sh("zfs get -Hpo value refquota tank/homes/cat")); v != "2147483648" {
+		t.Fatal(v)
+	}
+
+	box("ann", false, "")
+	mustNot("ann", "ann", "ls")
+	if !exists("/tank/homes/ann/s") || r.a.n.home("ann") == nil {
+		t.Fatal("the files should stay")
+	}
+	box("ann", true, "")
+	must("ann", "ann", "get s /tmp/back")
+
+	r.home("4")
+	if err := runPlan(dropPerson(r.a.n.cfg.clone(), "ben")); err != nil {
+		t.Fatal(err)
+	}
+	r.home("4")
+	r.sel(pShares, "ben")
+	t.Log("\n" + r.screen())
+	if !exists("/tank/homes/ben/s") || r.a.n.home("ben").kinds() != "off" {
+		t.Fatal("ben's files should stay")
+	}
+	add("ben", true)
+	r.clean()
+	must("ben", "ben", "get s /tmp/back")
+
+	if err := takeSnapshots(); err != nil {
+		t.Fatal(err)
+	}
+	r.refresh()
+	if len(r.a.n.snaps["tank/homes/ann"]) == 0 {
+		t.Fatal("no snapshots")
+	}
+	// A version opened beside the current files is just as private.
+	r.home("5")
+	r.sel(pSnaps, "ann")
+	r.keys("enter", "r", "enter", "enter")
+	r.clean()
+	old := ""
+	for _, s := range r.a.n.shares {
+		if s.origin != "" {
+			old = s.name
+		}
+	}
+	must("ann", old, "ls")
+	mustNot("ben", old, "ls")
+	r.sel(pShares, old)
+	r.home("4")
+	r.sel(pShares, old)
+	r.keys("d", "'"+old, "enter")
+	r.clean()
+
+	// Names that are taken.
+	r.keys("n", "'dan", "enter", "enter")
+	r.clean()
+	add("dan", true)
+	if f := r.form(); !strings.Contains(f.err, "already a share called dan") {
+		t.Fatal(f.err)
+	}
+	r.home("4")
+	r.sel(pShares, "ann")
+	r.keys("d", "'ann", "enter")
+	r.clean()
+	if exists("/tank/homes/ann") || r.a.n.home("ann") != nil {
+		t.Fatal("still there")
+	}
+	if len(r.a.n.drift) > 0 {
+		t.Fatal(r.a.n.drift)
+	}
+	r.home("1")
+	r.keys("x")
+	t.Log("\n" + r.screen())
+	r.keys("enter", "'tank", "enter")
+	r.clean()
+	if r.a.n.cfg.Homes != "" || len(r.a.n.cfg.Shares) > 0 {
+		t.Fatalf("%+v", r.a.n.cfg)
+	}
+	for _, p := range []string{"ann", "ben", "cat"} {
+		if err := runPlan(dropPerson(collect().cfg.clone(), p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestRigMonkey presses random keys for a minute, and everything it decides to do
 // really happens, except to the name and the network of this server.
 func TestRigMonkey(t *testing.T) {
@@ -1263,7 +1767,7 @@ func TestRigMonkey(t *testing.T) {
 	defer func() { runPlan = real }()
 	runPlan = func(p []Step) error {
 		for _, s := range p {
-			if x := s.String(); strings.Contains(x, "netplan") || strings.Contains(x, "hostname") || strings.Contains(x, "net-") {
+			if x := s.String(); regexp.MustCompile("netplan|hostname|net-|ifup|ifdown|interfaces|apt|ssh|reboot|poweroff").MatchString(x) {
 				return fmt.Errorf("not in this test")
 			}
 		}
@@ -1393,34 +1897,95 @@ func TestRigAfter(t *testing.T) {
 	r.sh("testparm -s >/dev/null 2>&1 && ls /etc/platter")
 }
 
-// The next two run on either side of a dead network, so each stands alone.
-func netTo(t *testing.T, addr string) *rig {
+// TestRigNet makes one network change through the screens and answers the
+// question, or not. A script outside looks if the server can still be reached,
+// so this runs with nohup. OP is one of:
+//
+//	addr CARD fixed|dhcp|off [ADDRESS GATEWAY DNS]
+//	team failover|lacp CARD CARD...
+//	split TEAM
+//	answer
+func TestRigNet(t *testing.T) {
 	r := setup(t)
-	r.a.press("esc", "")
-	r.a.push(r.a.system())
-	f := r.form()
-	f.get("Network").sel, f.get("Address").text = 0, addr
-	if f.get("DNS").text == "" {
-		f.get("DNS").text = "10.0.2.3"
+	op := strings.Fields(os.Getenv("OP"))
+	switch op[0] {
+	case "answer": // as if logging in again
+		r.refresh()
+	case "addr":
+		l := r.a.n.link(op[1])
+		if l == nil {
+			t.Fatal("no such card")
+		}
+		r.a.push(r.a.address(l))
+		f := r.form()
+		f.get("Network").sel = map[string]int{"fixed": 0, "dhcp": 1, "off": 2}[op[2]]
+		if len(op) > 3 {
+			f.get("Address").text = op[3]
+		}
+		if len(op) > 5 {
+			f.get("Gateway").text, f.get("DNS").text = op[4], op[5]
+		}
+		r.keys("enter")
+	case "team":
+		r.a.push(r.a.team())
+		f := r.form()
+		for i, o := range f.get("Ports").opts {
+			for _, c := range op[2:] {
+				f.get("Ports").on[i] = f.get("Ports").on[i] || strings.HasPrefix(o, c+" ")
+			}
+		}
+		if op[1] == "lacp" {
+			f.get("How").sel = 1
+		}
+		r.keys("enter")
+	case "split":
+		r.a.split(r.a.n.link(op[1]))
 	}
-	r.keys("enter", "enter")
+	if op[0] != "answer" {
+		if _, ok := r.a.over[len(r.a.over)-1].(*Impact); !ok {
+			t.Fatalf("no summary:\n%s", r.screen())
+		}
+		t.Log("\n" + r.screen())
+		r.keys("enter")
+	}
 	if _, ok := r.a.over[len(r.a.over)-1].(*NetCheck); !ok {
 		t.Fatalf("no question:\n%s", r.screen())
 	}
-	return r
+	switch os.Getenv("ANSWER") {
+	case "keep":
+		r.keys("enter")
+	case "back":
+		r.keys("esc")
+	default:
+		return
+	}
+	r.clean()
+	if pending() != nil {
+		t.Fatal("still waiting for an answer")
+	}
+	for _, l := range r.a.n.links {
+		t.Log(l.name, l.state(r.a.n), "main", l.main, "dhcp", l.dhcp)
+	}
+	t.Logf("%+v", r.a.n.net4)
 }
 
-func TestRigNetMove(t *testing.T) { netTo(t, "10.0.2.99/24") } // then nobody answers
-
-func TestRigNetKeep(t *testing.T) {
-	r := netTo(t, "10.0.2.15/24")
-	r = &rig{t, newApp(collect())} // as if logging in again
-	r.refresh()
-	if _, ok := r.a.over[0].(*NetCheck); !ok {
-		t.Fatal("not asked again after logging back in")
+// TestRigKernel takes ZFS away from the kernel that starts next, and has it built again.
+func TestRigKernel(t *testing.T) {
+	k := nextKernel()
+	v := strings.SplitN(readStr("/sys/module/zfs/version"), "-", 2)[0]
+	if out, err := exec.Command("dkms", "uninstall", "zfs/"+v, "-k", k).CombinedOutput(); err != nil {
+		t.Fatalf("%s %s", err, out)
 	}
-	r.keys("enter")
-	if pending() != nil || r.a.n.net4.DHCP {
-		t.Fatal(r.a.n.net4)
+	if noZFS() != k {
+		t.Fatal("it is still there")
 	}
+	exec.Command("dkms", "unbuild", "zfs/"+v, "-k", k).Run()
+	at := time.Now()
+	if err := runPlan([]Step{kernelStep()}); err != nil {
+		t.Fatal(err)
+	}
+	if noZFS() != "" {
+		t.Fatal("still missing")
+	}
+	t.Log("built in", time.Since(at))
 }

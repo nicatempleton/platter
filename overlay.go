@@ -160,7 +160,7 @@ func (f *Form) key(a *App, k, text string) {
 	default:
 		if x.kind == kText {
 			for _, r := range text {
-				if r >= 32 && r < 127 && width(x.text) < 400 {
+				if r >= 32 && r < 127 && width(x.text) < 2000 {
 					x.text += string(r)
 				}
 			}
@@ -169,7 +169,9 @@ func (f *Form) key(a *App, k, text string) {
 			case kToggle, kMulti:
 				x.on[row] = !x.on[row]
 			case kChoice:
-				x.sel = (x.sel + 1) % len(x.opts)
+				if len(x.opts) > 0 {
+					x.sel = (x.sel + 1) % len(x.opts)
+				}
 			}
 		}
 	}

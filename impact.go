@@ -196,10 +196,10 @@ func (c *NetCheck) key(a *App, k, _ string) {
 	switch k {
 	case "enter":
 		a.pop()
-		a.run(keepNetPlan(), "Kept. This server is on "+c.p.New.String()+".", nil)
+		a.run(keepNetPlan(), "Kept. This server is on "+c.p.Now+".", nil)
 	case "esc":
 		a.pop()
-		a.run(append([]Step{try("systemctl", "stop", undoUnit+".timer")}, undoNetPlan()...), "Put back to "+c.p.Old.String(), nil)
+		a.run(append([]Step{try("systemctl", "stop", undoUnit+".timer")}, undoNetPlan(c.p)...), "Put back to "+c.p.Was, nil)
 	}
 }
 
@@ -208,7 +208,7 @@ func (a *App) expire() {
 	for i, o := range a.over {
 		if c, ok := o.(*NetCheck); ok && time.Now().After(c.p.Until.Add(3*time.Second)) && pending() == nil {
 			a.over = append(a.over[:i:i], a.over[i+1:]...)
-			a.say("Nobody answered, so the network is back on %s", c.p.Old)
+			a.say("Nobody answered, so the network is back on %s", c.p.Was)
 			return
 		}
 	}
@@ -221,8 +221,8 @@ func (c *NetCheck) draw(a *App, scr Area) {
 	body := wrap("Over SSH your connection drops here. Log back in at the new address, run platter, and this same question is waiting. If you can't get in, do nothing.", w-6)
 	b := a.window(scr, w, len(body)+10, "Can you still reach this server?", t.warn)
 	in := b.sub(3, 2, b.w-6, b.h-3)
-	a.kv(in, 0, "was", c.p.Old.String(), t.dim)
-	a.kv(in, 1, "now", c.p.New.String(), t.ok)
+	a.kv(in, 0, "was", c.p.Was, t.dim)
+	a.kv(in, 1, "now", c.p.Now, t.ok)
 	y := 3
 	for _, s := range body {
 		in.text(0, y, s, t.fg)
@@ -235,25 +235,29 @@ func (c *NetCheck) draw(a *App, scr Area) {
 	a.keys(b, []hint{{"enter", "keep it"}, {"esc", "put it back now"}})
 }
 
-func (a *App) changeNet(v Net) {
+// changeNet shows what a network change does before it happens. shared says if
+// the connection people use the shares on is part of it.
+func (a *App) changeNet(title string, text []string, shared bool, plan []Step) {
 	n, t := a.n, a.t
-	old := n.net4
 	var used []*Share
 	for _, s := range n.shares {
-		if len(s.clients) > 0 {
+		if len(s.clients) > 0 && shared {
 			used = append(used, s)
 		}
 	}
-	l := a.para(fmt.Sprintf("This server moves from %s to %s.", old, v), t.fg)
+	var l [][]seg
+	for _, s := range text {
+		l = append(l, a.para(s, t.fg)...)
+	}
 	if len(used) > 0 {
-		l = append(l, a.para("Everything below drops. Anything set up with the old address stays cut off until you point it at the new one.", t.warn)...)
+		l = append(l, a.para("Everything below drops for a moment. Where the address changes, it stays cut off until you point it at the new one.", t.warn)...)
 		if hasBlock(used) {
 			l = append(l, a.para("VMs on iSCSI disks will hang or crash. Shut them down first.", t.bad)...)
 		}
 	}
 	for _, d := range n.disks {
 		if d.tran == "iscsi" && d.pool != "" {
-			l = append(l, a.para("Pool "+d.pool+" sits on disks this server reaches over the network. It stops if they cannot be reached from the new address.", t.bad)...)
+			l = append(l, a.para("Pool "+d.pool+" sits on disks this server reaches over the network. It stops if they cannot be reached afterwards.", t.bad)...)
 			break
 		}
 	}
@@ -261,7 +265,6 @@ func (a *App) changeNet(v Net) {
 	if len(used) > 0 {
 		l = append(append(l, nil), a.depends(used)...)
 	}
-	plan := changeNetPlan(n.iface, old, v)
-	a.push(&Impact{title: "What will this network change break?", lines: l, button: "change it", cmds: show(plan),
+	a.push(&Impact{title: title, lines: l, button: "change it", cmds: show(plan),
 		yes: func() { a.run(plan, "", nil) }})
 }
