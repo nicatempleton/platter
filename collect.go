@@ -25,6 +25,7 @@ type zVdev struct {
 	R     json.Number       `json:"read_errors"`
 	W     json.Number       `json:"write_errors"`
 	C     json.Number       `json:"checksum_errors"`
+	Done  json.Number       `json:"scan_processed"` // what a resilver wrote to it
 	Kids  map[string]*zVdev `json:"vdevs"`
 }
 
@@ -300,6 +301,7 @@ func (n *NAS) readPools(h *HealthFile) error {
 	}
 	for _, z := range zs {
 		p := &Pool{name: z.Name, state: z.State, guid: string(z.GUID), errors: int(num(z.Errors))}
+		resilver := z.Scan != nil && z.Scan.State == "SCANNING" && z.Scan.Func == "RESILVER"
 		add := func(v *zVdev, class string) {
 			g := &Vdev{name: v.Name, kind: v.Type, state: v.State, class: class}
 			var walk func(v *zVdev, filling bool)
@@ -329,7 +331,8 @@ func (n *NAS) readPools(h *HealthFile) error {
 				}
 				d.pool, d.vdev, d.zstate, d.guid, d.zpath = z.Name, g.name, v.State, string(v.GUID), v.Path
 				d.zr, d.zw, d.zc = int(num(v.R)), int(num(v.W)), int(num(v.C))
-				d.filling, d.holds = filling, ""
+				d.stale = !filling && resilver && num(v.Done) > 0
+				d.filling, d.holds = filling || d.stale, ""
 				g.disks = append(g.disks, d)
 			}
 			walk(v, false)

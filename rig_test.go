@@ -561,6 +561,7 @@ func TestRig(t *testing.T) {
 		}
 		was := r.a.n.pool("tank").size
 		r.keys("a")
+		r.pick("Add", "one disk")
 		r.pick("Disk", "RIG0005")
 		r.keys("enter", "'"+r.bySerial("RIG0005").dev, "enter")
 		r.clean()
@@ -677,6 +678,227 @@ func takeDown(r *rig) {
 		t.Fatal("people left")
 	}
 	r.fails("id kid")
+}
+
+// TestRigPairs grows a mirror with more pairs. It needs all six disks blank.
+func TestRigPairs(t *testing.T) {
+	r := setup(t)
+	if len(r.a.n.pools) > 0 {
+		t.Fatal("start without pools")
+	}
+	step := func(name string, f func(r *rig, t *testing.T)) {
+		if !t.Run(name, func(t *testing.T) { r.T = t; f(r, t) }) {
+			t.Fatalf("stopped at %s\n%s", name, r.screen())
+		}
+	}
+	pool := func() *Pool { r.refresh(); return r.a.n.pool("tank") }
+	grow := func(way string) {
+		r.Helper()
+		r.home("1")
+		r.sel(pPool, "tank")
+		r.keys("a")
+		r.pick("Add", way)
+	}
+	same := func() {
+		r.Helper()
+		r.sh("cd /tank && sha256sum --quiet -c /tmp/pairs.sum")
+	}
+
+	step("mirror with files", func(r *rig, t *testing.T) {
+		r.home("1")
+		r.keys("n", "'tank")
+		r.pickDisks("RIG0001", "RIG0002")
+		r.pick("Layout", "mirror")
+		r.keys("enter", "'tank", "enter")
+		r.clean()
+		r.sh("cd /tank && for i in $(seq 30); do head -c 8M /dev/urandom > f$i; done && sha256sum f* > /tmp/pairs.sum && sync")
+	})
+
+	step("one more copy", func(r *rig, t *testing.T) {
+		grow("one more copy")
+		r.pick("Disk", "RIG0005")
+		r.keys("enter", "'"+r.bySerial("RIG0005").dev, "enter")
+		r.clean()
+		seen := 0
+		for p := pool(); p.job != nil; p = pool() {
+			if seen++; p.spare() != 1 {
+				t.Fatalf("a disk that is still filling counts as a copy, spare %d", p.spare())
+			}
+		}
+		t.Log("looked", seen, "times while it filled")
+		r.sh("zpool wait -t resilver tank")
+		if p := pool(); p.layout() != "mirror" || p.spare() != 2 {
+			t.Fatalf("%s spare %d", p.layout(), p.spare())
+		}
+		d := r.bySerial("RIG0005")
+		r.sh("zpool detach tank %s && wipefs -aq %s-part1 %s && udevadm settle", d.id+"-part1", d.id, d.id)
+	})
+
+	step("a second pair, while files are written", func(r *rig, t *testing.T) {
+		r.sh("zpool set ashift=0 tank") // as on a pool that came from another system
+		was := pool()
+		grow("a new mirrored pair")
+		r.pickDisks("RIG0003")
+		r.keys("enter")
+		if r.form().err == "" {
+			t.Fatal("took one disk for a pair")
+		}
+		r.pickDisks("RIG0004")
+		t.Log("\n" + r.screen())
+		r.keys("enter")
+		t.Log("\n" + r.screen())
+
+		// Somebody puts a file system on one of them before the answer comes.
+		d := r.bySerial("RIG0004")
+		r.sh("mkfs.ext4 -q -F %s && udevadm settle", d.path)
+		r.keys("'tan", "enter")
+		if len(pool().data()) != 1 {
+			t.Fatal("went on without the name")
+		}
+		r.keys("'k", "enter")
+		if len(pool().data()) != 1 {
+			t.Fatal("took a disk with data")
+		}
+		if o := r.sh("blkid -o value -s TYPE %s", d.path); strings.TrimSpace(o) != "ext4" {
+			t.Fatal("the file system is gone")
+		}
+		r.sh("wipefs -aq %s && udevadm settle", d.path)
+
+		w := exec.Command("sh", "-c", "cd /tank && for i in $(seq 40); do head -c 8M /dev/urandom > w$i && sha256sum w$i >> /tmp/pairs.new || exit 1; done; sync")
+		os.Remove("/tmp/pairs.new")
+		if err := w.Start(); err != nil {
+			t.Fatal(err)
+		}
+		grow("a new mirrored pair")
+		r.pickDisks("RIG0003", "RIG0004")
+		r.keys("enter", "'tank", "enter")
+		r.clean()
+		if err := w.Wait(); err != nil {
+			t.Fatal("writing stopped: ", err)
+		}
+		r.sh("cat /tmp/pairs.new >> /tmp/pairs.sum")
+		p := pool()
+		if p.state != "ONLINE" || p.layout() != "2x mirror" || p.spare() != 1 || len(p.members()) != 4 || p.size < was.size*1.9 {
+			t.Fatalf("%s %s spare %d, %f to %f", p.state, p.layout(), p.spare(), was.size, p.size)
+		}
+		if o := strings.Fields(r.sh("zpool get -Hp -o value ashift tank mirror-0 mirror-1")); strings.Join(o, " ") != "12 12" {
+			t.Fatal(o)
+		}
+		if !strings.Contains(r.sh("zpool status -P tank"), "RIG0004-part1") {
+			t.Fatal("not by id")
+		}
+		same()
+		t.Log("\n" + r.screen())
+	})
+
+	step("what a pool of pairs is offered", func(r *rig, t *testing.T) {
+		grow("a new mirrored pair")
+		if o := r.form().get("Add").opts; len(o) != 1 {
+			t.Fatalf("uneven groups offered: %v", o)
+		}
+		d := r.bySerial("RIG0006")
+		r.sh("mkfs.ext4 -q -F %s && udevadm settle", d.path)
+		r.home("1")
+		r.keys("a")
+		if len(r.a.over) > 0 || !strings.Contains(r.a.toast, "needs 2 blank disks") {
+			t.Fatalf("%q\n%s", r.a.toast, r.screen())
+		}
+		r.sh("wipefs -aq %s && udevadm settle", d.path)
+	})
+
+	step("a dead disk in each pair", func(r *rig, t *testing.T) {
+		r.sh("echo 1 > /sys/block/%s/device/delete", r.bySerial("RIG0001").dev)
+		r.sh("echo 1 > /sys/block/%s/device/delete", r.bySerial("RIG0003").dev)
+		r.sh("head -c 8M /dev/urandom > /tank/late && sync; sleep 2; cd /tank && sha256sum late >> /tmp/pairs.sum")
+		if p := pool(); p.state != "DEGRADED" || p.spare() != 0 {
+			t.Fatalf("%s spare %d", p.state, p.spare())
+		}
+		same()
+		r.home("1")
+		r.keys("a")
+		if len(r.a.over) > 0 {
+			t.Fatal("offered to grow a broken pool")
+		}
+		t.Log("\n" + r.screen())
+		for i, fresh := range []string{"RIG0005", "RIG0006"} {
+			r.home("3")
+			r.a.cur[pDisks] = -1
+			for j, x := range r.a.n.disks {
+				if x.failed() && x.pool == "tank" {
+					r.a.cur[pDisks] = j
+				}
+			}
+			if r.a.cur[pDisks] < 0 {
+				t.Fatalf("round %d: no dead disk shown", i)
+			}
+			r.keys("r")
+			r.pick("New disk", fresh)
+			r.keys("enter", "'"+r.bySerial(fresh).dev, "enter")
+			r.clean()
+			if p := r.a.n.pool("tank"); p.job != nil && p.spare() != 0 {
+				t.Fatalf("still filling, but spare %d", p.spare())
+			}
+			r.sh("zpool wait -t resilver tank")
+			for range 40 { // ZFS drops the old disk a moment later
+				if len(pool().members()) == 4 {
+					break
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+		if p := pool(); p.state != "ONLINE" || p.spare() != 1 || p.layout() != "2x mirror" {
+			t.Fatalf("%s %s spare %d", p.state, p.layout(), p.spare())
+		}
+		same()
+		r.sh("for h in /sys/class/scsi_host/host*/scan; do echo '- - -' > $h; done; udevadm settle; sleep 1")
+	})
+
+	step("export, import, scrub, destroy", func(r *rig, t *testing.T) {
+		r.sh("zpool export tank && sleep 1")
+		r.home("1")
+		r.keys("i", "enter", "enter")
+		r.clean()
+		if p := pool(); p == nil || p.layout() != "2x mirror" {
+			t.Fatalf("%+v", p)
+		}
+		r.sh("zpool scrub -w tank")
+		same()
+		if p := pool(); p.errors != 0 || p.scrubErrs != 0 || p.state != "ONLINE" {
+			t.Fatalf("%+v", p)
+		}
+		r.home("1")
+		r.keys("x", "enter", "'tank", "enter")
+		r.clean()
+		if len(r.a.n.pools) != 0 {
+			t.Fatal("still there")
+		}
+	})
+
+	step("a second raidz group", func(r *rig, t *testing.T) {
+		for _, s := range []string{"RIG0001", "RIG0003"} { // pulled out earlier, so they still have their old copy
+			r.home("3")
+			r.sel(pDisks, s)
+			r.keys("x", "'"+r.bySerial(s).dev, "enter")
+			r.clean()
+		}
+		r.home("1")
+		r.keys("n", "'tank")
+		r.pickDisks("RIG0001", "RIG0002", "RIG0003")
+		r.pick("Layout", "raidz1")
+		r.keys("enter", "'tank", "enter")
+		r.clean()
+		was := pool().size
+		grow("a new group of 3 disks")
+		r.pickDisks("RIG0004", "RIG0005", "RIG0006")
+		r.keys("enter", "'tank", "enter")
+		r.clean()
+		if p := pool(); p.state != "ONLINE" || p.layout() != "2x raidz1" || p.spare() != 1 || p.size < was*1.9 {
+			t.Fatalf("%s %s spare %d, %f to %f", p.state, p.layout(), p.spare(), was, p.size)
+		}
+		r.home("1")
+		r.keys("x", "enter", "'tank", "enter")
+		r.clean()
+	})
 }
 
 // The next two run on either side of a dead network, so each stands alone.

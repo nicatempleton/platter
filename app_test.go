@@ -224,3 +224,99 @@ func TestFullness(t *testing.T) {
 		}
 	}
 }
+
+func TestGrow(t *testing.T) {
+	ds := fake().disks
+	last := func(p []Step) string { return p[len(p)-1].String() }
+	p := addGroup("tank", "mirror", "12", ds[:2])
+	if len(p) != 3 || !strings.Contains(last(p), "zpool add -o ashift=12 tank mirror "+ds[0].id+" "+ds[1].id) || strings.Contains(last(p), " -f") {
+		t.Error(show(p))
+	}
+	for _, odd := range []string{"", "0", "-"} {
+		if s := last(addGroup("tank", "mirror", odd, ds[:2])); strings.Contains(s, "ashift") {
+			t.Errorf("%q: %s", odd, s)
+		}
+	}
+
+	// What is offered depends on the pool and on how many blank disks there are.
+	ways := func(blank int, groups ...*Vdev) (string, string) {
+		n := &NAS{cfg: &Config{}, snaps: map[string][]Snap{}, on: map[string]bool{}}
+		for _, g := range groups {
+			n.disks = append(n.disks, g.disks...)
+		}
+		for i := range blank {
+			n.disks = append(n.disks, &Disk{dev: fmt.Sprint("new", i), serial: fmt.Sprint("N", i), bytes: 6e12})
+		}
+		p := &Pool{name: "tank", state: "ONLINE", vdevs: groups}
+		n.pools = []*Pool{p}
+		a := newApp(n)
+		a.w, a.h = 130, 44
+		a.growPool(p)
+		a.render()
+		if len(a.over) == 0 {
+			return "", a.toast
+		}
+		f := a.over[0].(*Form)
+		return strings.Join(f.get("Add").opts, ", "), f.note(f)
+	}
+	group := func(name, kind string, disks int, tb float64) *Vdev {
+		v := &Vdev{name: name, kind: kind, state: "ONLINE", class: "normal"}
+		for i := range disks {
+			v.disks = append(v.disks, &Disk{dev: fmt.Sprint(name, i), pool: "tank", vdev: name, zstate: "ONLINE", bytes: tb * 1e12})
+		}
+		return v
+	}
+	m := func(i int, tb float64) *Vdev { return group(fmt.Sprint("mirror-", i), "mirror", 2, tb) }
+	for _, c := range []struct {
+		blank  int
+		groups []*Vdev
+		want   string
+		says   string
+	}{
+		{2, []*Vdev{m(0, 4)}, "a new mirrored pair, one more copy", "Pick 2 disks"},
+		{2, []*Vdev{m(0, 8)}, "a new mirrored pair", "another size"}, // too small to copy, fine for a pair
+		{1, []*Vdev{m(0, 4)}, "one more copy", "needs 2 blank disks, there is only 1"},
+		{2, []*Vdev{m(0, 4), m(1, 4)}, "a new mirrored pair", "Pick 2 disks"},
+		{1, []*Vdev{m(0, 4), m(1, 4)}, "", "needs 2 blank disks, there is only 1"},
+		{1, []*Vdev{m(0, 8)}, "", "big enough"},
+		{3, []*Vdev{group("raidz1-0", "raidz", 3, 4)}, "a new group of 3 disks, one disk", "Pick 3 disks"},
+		{1, []*Vdev{group("sda", "disk", 1, 4)}, "one more copy", "full copy"},
+		{2, []*Vdev{group("sda", "disk", 1, 4), group("sdb", "disk", 1, 4)}, "", "cannot grow"},
+		{0, []*Vdev{m(0, 4)}, "", "No unused disks"},
+	} {
+		if got, says := ways(c.blank, c.groups...); got != c.want || !strings.Contains(says, c.says) {
+			t.Errorf("%d blank, %d groups of %s: %q, %q", c.blank, len(c.groups), c.groups[0].name, got, says)
+		}
+	}
+}
+
+func TestSpareWhileFilling(t *testing.T) {
+	ok, dead, fill, stale := Disk{zstate: "ONLINE"}, Disk{zstate: "REMOVED"}, Disk{zstate: "ONLINE", filling: true}, Disk{zstate: "ONLINE", filling: true, stale: true}
+	for _, c := range []struct {
+		name, kind string
+		want       int
+		ds         []Disk
+	}{
+		{"mirror-0", "mirror", 1, []Disk{ok, ok}},
+		{"mirror-0", "mirror", 0, []Disk{ok, dead}},
+		{"mirror-0", "mirror", 0, []Disk{ok, dead, fill}}, // being replaced
+		{"mirror-0", "mirror", 1, []Disk{ok, ok, fill}},   // the old one still works
+		{"mirror-0", "mirror", 0, []Disk{ok, stale}},      // came back after a while
+		{"raidz1-0", "raidz", 0, []Disk{ok, ok, dead, fill}},
+		{"raidz1-0", "raidz", 1, []Disk{ok, ok, ok, fill}},
+		{"raidz1-0", "raidz", 0, []Disk{ok, ok, stale}},
+	} {
+		v := &Vdev{name: c.name, kind: c.kind, class: "normal"}
+		for i := range c.ds {
+			v.disks = append(v.disks, &c.ds[i])
+		}
+		p := &Pool{vdevs: []*Vdev{v}}
+		if got := p.spare(); got != c.want {
+			t.Errorf("%s %+v: %d, want %d", c.name, c.ds, got, c.want)
+		}
+	}
+	p := &Pool{job: &Job{kind: "resilver"}, vdevs: []*Vdev{{name: "mirror-0", kind: "mirror", disks: []*Disk{&ok, &ok, &ok}}}}
+	if p.spare() != 1 {
+		t.Error("a resilver that has just begun counts as done")
+	}
+}

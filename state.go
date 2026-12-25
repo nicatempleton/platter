@@ -26,7 +26,8 @@ type Disk struct {
 	guid                          string
 	zpath                         string // the path ZFS knows it by
 	vdev                          string
-	filling                       bool
+	filling                       bool   // does not have all its data yet
+	stale                         bool   // filling, and no other disk stands in for it
 	missing                       bool   // ZFS expects it but it is not there
 	holds                         string // why it cannot be used: system, or what is on it
 	system                        bool   // the running system lives here
@@ -107,12 +108,18 @@ type Vdev struct {
 	disks             []*Disk
 }
 
-// spare is how many more disks this group can lose.
+// spare is how many more disks this group can lose. A disk that is still being
+// filled protects nothing yet.
 func (v *Vdev) spare() int {
 	n := 0
 	switch {
 	case v.kind == "mirror":
-		n = len(v.disks) - 1
+		for _, d := range v.disks {
+			if !d.failed() && !d.filling {
+				n++
+			}
+		}
+		return n - 1
 	case strings.HasPrefix(v.name, "raidz1"):
 		n = 1
 	case strings.HasPrefix(v.name, "raidz2"):
@@ -121,7 +128,7 @@ func (v *Vdev) spare() int {
 		n = 3
 	}
 	for _, d := range v.disks {
-		if d.failed() {
+		if d.failed() || d.stale {
 			n--
 		}
 	}
@@ -176,6 +183,14 @@ func (p *Pool) spare() int {
 	}
 	if n == 99 {
 		return 0
+	}
+	if p.job != nil && p.job.kind == "resilver" && n > 0 {
+		for _, d := range p.members() {
+			if d.filling {
+				return n
+			}
+		}
+		return n - 1 // it has only just begun, ZFS does not say yet which disk it fills
 	}
 	return n
 }

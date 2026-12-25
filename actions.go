@@ -321,6 +321,25 @@ func (a *App) noDisks() {
 	a.say("No unused disks")
 }
 
+// addGroup plans one more group of disks for a pool, beside the ones it has.
+// ZFS itself refuses a group that is not like the others, as long as nobody
+// passes -f. ashift is the block size of the groups already there: a pool from
+// another system may not hand it on to new disks by itself.
+func addGroup(pool, layout, ashift string, ds []*Disk) (plan []Step) {
+	argv := []string{"zpool", "add"}
+	if n, err := strconv.Atoi(ashift); err == nil && n > 0 {
+		argv = append(argv, "-o", "ashift="+ashift)
+	}
+	argv = append(argv, pool, layout)
+	for _, d := range ds {
+		plan = append(plan, blank(d))
+		argv = append(argv, d.id)
+	}
+	return append(plan, cmd(argv...))
+}
+
+// growPool offers the two ways to grow: a disk for the group that is there, or
+// a whole new group beside it.
 func (a *App) growPool(p *Pool) {
 	if p.job != nil {
 		a.say("%s is busy with a %s", p.name, p.job.kind)
@@ -330,41 +349,127 @@ func (a *App) growPool(p *Pool) {
 		a.say("Fix %s first, it is %s", p.name, strings.ToLower(p.state))
 		return
 	}
-	if len(p.data()) != 1 {
-		a.say("%s has several groups of disks. Platter cannot grow those yet.", p.name)
+	groups := p.data()
+	if len(groups) == 0 {
 		return
 	}
-	v := p.data()[0]
-	need := v.disks[0].bytes
-	for _, d := range v.disks {
-		need = min(need, d.bytes)
+	v := groups[0]
+	single := v.kind == "disk" || v.kind == "file"
+	if !single && v.kind != "mirror" && v.kind != "raidz" || single && len(groups) > 1 {
+		a.say("Platter cannot grow a pool like %s yet", p.name)
+		return
 	}
 	ds, labels := a.unused()
-	var fit []*Disk
-	var fl []string
-	for i, d := range ds {
-		if d.bytes >= need*.999 {
-			fit, fl = append(fit, d), append(fl, labels[i])
-		}
-	}
 	if len(ds) == 0 {
 		a.noDisks()
 		return
 	}
-	if len(fit) == 0 {
-		a.say("No unused disk is big enough for %s", p.name)
+
+	// One disk more in the group. With several groups that would leave them uneven.
+	copies := v.kind != "raidz"
+	need := v.disks[0].bytes
+	for _, d := range v.disks {
+		need = min(need, d.bytes)
+	}
+	var fit []*Disk
+	var fl []string
+	for i, d := range ds {
+		if len(groups) == 1 && d.bytes >= need*.999 {
+			fit, fl = append(fit, d), append(fl, labels[i])
+		}
+	}
+
+	// A new group is as wide as the ones there. A pool of one disk has no group to repeat.
+	wide, layout := len(v.disks), strings.SplitN(v.name, "-", 2)[0]
+	group := fmt.Sprintf("group of %d disks", wide)
+	if v.kind == "mirror" && wide == 2 {
+		group = "mirrored pair"
+	}
+	canGroup := !single && len(ds) >= wide
+
+	var ways []string
+	if canGroup {
+		ways = append(ways, "a new "+group)
+	}
+	if len(fit) > 0 {
+		ways = append(ways, map[bool]string{true: "one more copy", false: "one disk"}[copies])
+	}
+	short := fmt.Sprintf("A new %s needs %d blank disks, there is only %d.", group, wide, len(ds))
+	if len(ways) == 0 {
+		switch {
+		case len(groups) > 1:
+			a.say("%s", short)
+		case single:
+			a.say("No unused disk is big enough for %s", p.name)
+		default:
+			a.say("No blank disk is big enough to join. %s", short)
+		}
 		return
 	}
-	copies := v.kind != "raidz"
-	a.push(&Form{title: "Add a disk to " + p.name, button: "continue",
-		fields: []*Field{{label: "Disk", kind: kList, opts: fl}},
-		note: func(f *Form) string {
-			if copies {
-				return "It becomes one more full copy of everything, so the pool can lose another disk. The space stays the same."
+	isGroup := func(f *Form) bool { return canGroup && f.get("Add").sel == 0 }
+	picked := func(f *Form) (o []*Disk) {
+		for i, on := range f.get("Disks").on {
+			if on {
+				o = append(o, ds[i])
 			}
-			return fmt.Sprintf("%s gets about %s bigger. It keeps the same protection and stays online while it spreads the data out.", p.name, size(need/tib*.93))
+		}
+		return
+	}
+	a.push(&Form{title: "Grow " + p.name, button: "continue",
+		fields: []*Field{
+			{label: "Add", kind: kChoice, opts: ways},
+			{label: "Disks", kind: kMulti, opts: labels, on: make([]bool, len(ds)), show: isGroup},
+			{label: "Disk", kind: kList, opts: fl, show: func(f *Form) bool { return !isGroup(f) }},
+		},
+		note: func(f *Form) string {
+			if isGroup(f) {
+				l := picked(f)
+				if len(l) != wide {
+					return fmt.Sprintf("Pick %d disks, %d picked. They can be another size than the ones in %s now.", wide, len(l), p.name)
+				}
+				s := fmt.Sprintf("About %s more space, at once. Files already there stay where they are.", size(usable(layout, l)))
+				for _, d := range l {
+					if d.bytes != l[0].bytes {
+						s += " These disks are different sizes, so the bigger ones are partly wasted."
+						break
+					}
+				}
+				return s
+			}
+			s := "It becomes one more full copy of everything, so the pool can lose another disk. The space stays the same."
+			if !copies {
+				s = fmt.Sprintf("%s gets about %s bigger. It keeps the same protection and stays online while it spreads the data out.", p.name, size(need/tib*.93))
+			}
+			if !single && !canGroup {
+				s += " " + short
+			}
+			return s
 		},
 		submit: func(f *Form) string {
+			if isGroup(f) {
+				l := picked(f)
+				if len(l) != wide {
+					return fmt.Sprintf("Pick %d disks, %d picked", wide, len(l))
+				}
+				ashift, _ := read("zpool", "get", "-Hp", "-o", "value", "ashift", p.name, v.name)
+				plan := addGroup(p.name, layout, strings.TrimSpace(string(ashift)), l)
+				var devs []string
+				for _, d := range l {
+					devs = append(devs, d.dev)
+				}
+				names := strings.Join(devs, " and ")
+				if len(devs) > 2 {
+					names = strings.Join(devs, ", ")
+				}
+				loses := count(v.spare()+1, "disk", "disks")
+				a.pop()
+				a.push(&Confirm{title: "Add a " + group + " to " + p.name + "?", need: p.name, danger: true,
+					text: []string{"Uses all of " + names + ".",
+						"This is for good: Platter cannot take the new " + group + " out again.",
+						"Every group matters: if any one of them loses " + loses + ", all of " + p.name + " is lost."},
+					cmds: show(plan), yes: func() { a.run(plan, p.name+" is bigger now", nil) }})
+				return ""
+			}
 			d := fit[f.get("Disk").sel]
 			to := v.name
 			if copies {

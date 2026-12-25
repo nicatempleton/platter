@@ -478,7 +478,7 @@ func (a *App) drawFull(r Area) {
 		p := n.pools[cur]
 		title(p.name)
 		a.poolDetail(det, p)
-		a.keys(db, []hint{{"s", "scrub"}, {"a", "add a disk"}, {"n", "new pool"}, {"i", "import"}, {"x", "destroy"}})
+		a.keys(db, []hint{{"s", "scrub"}, {"a", "add disks"}, {"n", "new pool"}, {"i", "import"}, {"x", "destroy"}})
 	case pDisks:
 		// Disks are found, not created, so replace the "n new" tag.
 		tag(lb, fmt.Sprintf("%d found", count), t.fg, t.panel[id])

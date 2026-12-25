@@ -40,7 +40,7 @@ file back. Platter does that over SSH, in one app, and stays out of the way.
 
 | | |
 |---|---|
-| **Pools** | Create, import, grow, scrub, replace a dead disk, destroy. Mirror, raidz1, raidz2, raidz3 or single |
+| **Pools** | Create, import, grow by a disk or by a whole mirrored pair or raidz group, scrub, replace a dead disk, destroy. Mirror, raidz1, raidz2, raidz3 or single |
 | **Shares** | SMB, NFS and iSCSI. Each person gets none, read, or read/write. No ACL maze |
 | **Snapshots** | Hourly, daily, weekly and monthly. Open an old version beside the live one, or roll back. Offered to Windows as "Previous Versions" |
 | **Disk health** | SMART, scheduled self tests, and 30 days of temperature, latency and bad sectors |
@@ -97,8 +97,9 @@ The mouse works too.
 ## Where it stands
 
 **Tested end to end** in virtual machines with virtual disks: creating, importing, growing and destroying
-pools, pulling a disk and replacing it, sharing to real SMB, NFS and iSCSI clients, snapshots and restores,
-network undo, and coming back after a reboot.
+pools, adding a mirrored pair while files are written, pulling a disk (or one from each pair) and replacing
+it, sharing to real SMB, NFS and iSCSI clients, snapshots and restores, network undo, and coming back after
+a reboot.
 
 **Tried on a server in use**, a VM with a mirror and real files on it: a restart, two power
 cuts during writes, a disk that vanished during a copy and came back, a network change nobody confirmed,
@@ -111,7 +112,6 @@ a pool filled to the last byte, and a Proxmox VM running from an iSCSI disk. Eve
 - Long-term use
 
 **Not built yet**
-- Adding a second mirror or raidz group to a pool
 - Log, cache and spare disks
 - UPS shutdown
 - System updates and SSH settings
