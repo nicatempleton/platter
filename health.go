@@ -226,11 +226,7 @@ func check() error {
 			fresh = append(fresh, a)
 		}
 	}
-	for k, text := range hf.Open {
-		if found[k] == nil && strings.HasPrefix(k, "pool-state:") {
-			fresh = append(fresh, &Alert{Sev: "info", Text: "Fixed: " + text, Detail: "It is back to normal."})
-		}
-	}
+	fresh = append(fresh, recovered(n, hf.Open)...)
 	hf.Open = map[string]string{}
 	for k, a := range found {
 		hf.Open[k] = a.Text
@@ -250,6 +246,25 @@ func check() error {
 }
 
 func smartctl(argv ...string) ([]byte, error) { return read(append([]string{"smartctl"}, argv...)...) }
+
+// recovered says which pools came back. A pool that got worse or went away also
+// leaves its old alert behind, so only one that is online now counts. A disk
+// that was gone for a while is still behind at that point.
+func recovered(n *NAS, open map[string]string) (o []*Alert) {
+	for _, p := range n.pools {
+		if p.state != "ONLINE" {
+			continue
+		}
+		for k := range open {
+			if strings.HasPrefix(k, "pool-state:"+p.name+":") {
+				o = append(o, &Alert{Sev: "info", Text: p.name + " is online again",
+					Detail: "If a disk was away, ZFS now copies what it missed. You get a message when that is done, and until then that disk is no full backup for the others."})
+				break
+			}
+		}
+	}
+	return o
+}
 
 func scanAlert(p *Pool) *Alert {
 	a := &Alert{Sev: "info", Text: p.name + ": " + p.scanKind + " finished, nothing to repair", Detail: "No errors."}

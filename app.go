@@ -12,6 +12,10 @@ import (
 
 const appName = "Platter"
 
+// version goes up with every check-in, and each one has a git tag. The last
+// number is for fixes, the middle one for features.
+const version = "0.2.0"
+
 const (
 	pPool = iota
 	pIO

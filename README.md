@@ -100,6 +100,10 @@ The mouse works too.
 pools, pulling a disk and replacing it, sharing to real SMB, NFS and iSCSI clients, snapshots and restores,
 network undo, and coming back after a reboot.
 
+**Tried on a server in use**, a VM with a mirror and real files on it: a restart, two power
+cuts during writes, a disk that vanished during a copy and came back, a network change nobody confirmed,
+and a Proxmox VM running from an iSCSI disk. Every file was checked against its original afterwards.
+
 **Not proven yet**
 - SMART readings and the bay light on physical disks
 - Alerts to a real ntfy server, only to a stand-in (Discord is confirmed)
@@ -112,6 +116,9 @@ network undo, and coming back after a reboot.
 - UPS shutdown
 - System updates and SSH settings
 - Changing network settings on servers that don't use netplan (Debian's cloud images do)
+
+Versions stay below 1.0 until that list is shorter. The middle number goes up for features and the
+last one for fixes. `platter --version` shows yours, and each version has a git tag.
 
 ## Under the hood
 

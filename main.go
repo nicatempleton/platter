@@ -15,6 +15,7 @@ const usage = `Platter runs your NAS from the terminal.
 
   platter              open the app
   platter install      set this Debian server up for it (creates no pools or shares)
+  platter --version    show the version
 
   --theme NAME         Midnight, Gruvbox, Nord or Paper
   --truecolor          force 24-bit colour, handy over ssh
@@ -25,8 +26,13 @@ Used by timers and services: check, snapshots, boot, shutdown, net-undo
 func main() {
 	theme := flag.String("theme", "", "")
 	full := flag.Bool("truecolor", false, "")
+	ver := flag.Bool("version", false, "")
 	flag.Usage = func() { fmt.Print(usage) }
 	flag.Parse()
+	if *ver {
+		fmt.Println(appName, version)
+		return
+	}
 	if os.Geteuid() != 0 {
 		me, err := os.Executable()
 		sudo, err2 := exec.LookPath("sudo")

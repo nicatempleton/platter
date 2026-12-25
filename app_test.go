@@ -198,3 +198,15 @@ func TestImportList(t *testing.T) {
 		t.Fatalf("%+v", l)
 	}
 }
+
+func TestRecovered(t *testing.T) {
+	open := map[string]string{"pool-state:tank:DEGRADED": "tank is degraded", "pool-full:tank:80": "tank is over 80% full"}
+	for state, want := range map[string]int{"ONLINE": 1, "DEGRADED": 0, "SUSPENDED": 0} {
+		if got := recovered(&NAS{pools: []*Pool{{name: "tank", state: state}, {name: "tank2", state: "ONLINE"}}}, open); len(got) != want {
+			t.Errorf("%s: %d alerts, want %d", state, len(got), want)
+		}
+	}
+	if len(recovered(&NAS{}, open)) != 0 {
+		t.Error("a pool that is gone is not back")
+	}
+}

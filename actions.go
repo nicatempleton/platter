@@ -1204,7 +1204,7 @@ func (a *App) system() *Form {
 }
 
 func (a *App) menu() *Menu {
-	return &Menu{title: appName, items: []item{
+	return &Menu{title: appName + " " + version, items: []item{
 		{"Theme", a.t.name, func() {
 			var it []item
 			for i := range themes {
@@ -1234,7 +1234,7 @@ func (a *App) showLog() {
 }
 
 func (a *App) help() *Viewer {
-	return &Viewer{title: "Keys", lines: strings.Split(`== Dashboard
+	return &Viewer{title: appName + " " + version + " keys", lines: strings.Split(`== Dashboard
 1 to 6        show or hide a panel
 tab, arrows   move between panels
 enter         open the panel full screen
