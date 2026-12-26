@@ -15,7 +15,7 @@ const appName = "Platter"
 
 // version goes up with every check-in, and each one has a git tag. The last
 // number is for fixes, the middle one for features.
-const version = "0.5.1"
+const version = "0.5.2"
 
 const (
 	pPool = iota
@@ -135,9 +135,29 @@ func (a *App) refresh() {
 	a.cmds = append(a.cmds, func() tea.Msg { return stateMsg{collect()} })
 }
 
-// working counts plans that are being carried out. The program does not end
-// before they do, or a change could stop half way.
-var working sync.WaitGroup
+// Work lets the program end only once the plan that is being carried out is done, or a
+// change could stop half way. After that no new one starts.
+type Work struct {
+	sync.Mutex
+	ended bool
+}
+
+var working Work
+
+// do runs f, unless the program is ending.
+func (w *Work) do(f func()) {
+	w.Lock()
+	defer w.Unlock()
+	if !w.ended {
+		f()
+	}
+}
+
+func (w *Work) end() {
+	w.Lock()
+	w.ended = true
+	w.Unlock()
+}
 
 // leave quits, or waits with that until the running change is done.
 func (a *App) leave() {
@@ -160,11 +180,12 @@ func (a *App) run(plan []Step, ok string, after func()) {
 		return
 	}
 	a.busy = "Working"
-	a.cmds = append(a.cmds, func() tea.Msg {
-		working.Add(1)
-		defer working.Done()
-		err := runPlan(plan)
-		return doneMsg{collect(), err, ok, after}
+	a.cmds = append(a.cmds, func() (m tea.Msg) {
+		working.do(func() {
+			err := runPlan(plan)
+			m = doneMsg{collect(), err, ok, after}
+		})
+		return
 	})
 }
 

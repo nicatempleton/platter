@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -124,7 +125,9 @@ type smartOut struct {
 func (h *Health) readSmart(out []byte) {
 	var v smartOut
 	if json.Unmarshal(out, &v) != nil || v.Smart == nil {
-		h.Smart = false
+		// What it said about itself still counts, because a disk that stops answering did not
+		// get better. What it was doing at that moment does not.
+		h.Smart, h.Hot, h.Temp, h.TestPct = false, false, 0, -1
 		return
 	}
 	h.Smart, h.Failing = true, !v.Smart.Passed
@@ -368,8 +371,7 @@ func space() error {
 func problems(n *NAS) map[string]*Alert {
 	o := map[string]*Alert{}
 	for _, p := range n.pools {
-		switch {
-		case p.state != "ONLINE":
+		if p.state != "ONLINE" {
 			var who []string
 			for _, d := range p.members() {
 				if d.failed() && d.role != "cache" {
@@ -380,7 +382,9 @@ func problems(n *NAS) map[string]*Alert {
 			dev := ""
 			if len(who) > 0 {
 				det = "Not working: " + strings.Join(who, ", ") + ". "
-				if s := p.spare(); s > 0 {
+				if s := p.spare(); p.errors > 0 {
+					det += "Some files are damaged. "
+				} else if s > 0 {
 					det += "Your files are fine and the pool can lose " + count(s, "more disk", "more disks") + ". "
 				} else if s == 0 && p.job != nil && p.job.kind == "resilver" {
 					det += "Your files are fine. There is no protection left until the new copy is complete. "
@@ -399,7 +403,8 @@ func problems(n *NAS) map[string]*Alert {
 				det = "Too many of its disks stopped answering at once, so ZFS paused everything on it. That is often a cable, a controller or power. Get the disks back, then open the pool and press c."
 			}
 			o["pool-state:"+p.name+":"+p.state] = &Alert{Sev: "bad", Text: p.name + " is " + strings.ToLower(p.state), Detail: det, Disk: dev}
-		case p.errors > 0:
+		}
+		if p.errors > 0 {
 			o["pool-errors:"+p.name] = &Alert{Sev: "bad", Text: p.name + " has damaged data", Detail: "ZFS found errors it could not repair. zpool status -v " + p.name + " lists the files."}
 		}
 		if k, a := fullness(p, n.cfg.iscsiOn(p.name)); a != nil {
@@ -467,19 +472,50 @@ func scheduledTests(n *NAS, now time.Time) {
 		if p := n.pool(d.pool); p != nil && p.job != nil {
 			continue
 		}
-		kind := ""
-		switch {
-		case now.Sub(d.h.Long) > 30*24*time.Hour && !d.h.Short.IsZero():
-			kind, d.h.Long = "long", now
-		case now.Sub(d.h.Short) > 7*24*time.Hour-6*time.Hour:
-			kind = "short"
-		default:
+		kind := dueTest(d.h, now)
+		if kind == "" {
 			continue
 		}
-		d.h.Short = now
 		_, err := smartctl("-t", kind, d.path)
+		d.h.tested(kind, now, started(err))
 		logLine("test  smartctl -t %s %s  (%v)", kind, d.path, err)
 	}
+}
+
+const longEvery, shortEvery = 30 * 24 * time.Hour, 7*24*time.Hour - 6*time.Hour
+
+func dueTest(h *Health, now time.Time) string {
+	switch {
+	case now.Sub(h.Long) > longEvery && !h.Short.IsZero():
+		return "long"
+	case now.Sub(h.Short) > shortEvery:
+		return "short"
+	}
+	return ""
+}
+
+// tested remembers a test. A long one covers what the short one looks at. One that
+// did not start is tried again the next night, and not every ten minutes.
+func (h *Health) tested(kind string, now time.Time, ok bool) {
+	ago := func(every time.Duration) time.Time {
+		if ok {
+			return now
+		}
+		return now.Add(18*time.Hour - every)
+	}
+	if kind == "long" {
+		h.Long = ago(longEvery)
+	}
+	if kind == "short" || ok {
+		h.Short = ago(shortEvery)
+	}
+}
+
+// started says if smartctl did what it was asked. Only the lowest three bits of its
+// exit code are about that, the others describe the disk.
+func started(err error) bool {
+	var x *exec.ExitError
+	return err == nil || errors.As(err, &x) && x.ExitCode() >= 0 && x.ExitCode()&7 == 0
 }
 
 // ---- Alerts ----

@@ -348,7 +348,7 @@ func (a *App) split(l *Link) {
 func (n *NAS) teamTrouble() map[string]*Alert {
 	o := map[string]*Alert{}
 	for _, l := range n.links {
-		if l.kind != "bond" {
+		if l.kind != "bond" || !l.on {
 			continue
 		}
 		var out []string
@@ -357,7 +357,10 @@ func (n *NAS) teamTrouble() map[string]*Alert {
 				out = append(out, p)
 			}
 		}
-		if len(out) > 0 && len(out) < len(l.ports) {
+		if len(out) > 0 && len(out) == len(l.ports) {
+			o["net-port:"+l.name+":all"] = &Alert{Sev: "bad", Text: l.name + " has no connection left",
+				Detail: "None of its ports (" + strings.Join(out, ", ") + ") has a working cable. Check the switch first, since they all went."}
+		} else if len(out) > 0 {
 			o["net-port:"+l.name+":"+strings.Join(out, ",")] = &Alert{Sev: "warn", Text: l.name + " lost " + strings.Join(out, " and "),
 				Detail: "The other ports carry on, so everything still works. Check the cable and the switch port."}
 		}

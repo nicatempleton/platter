@@ -72,6 +72,15 @@ func show(plan []Step) (o []string) {
 // read runs a command that only looks at the system.
 func read(argv ...string) ([]byte, error) { return runCmd(25*time.Second, "", argv) }
 
+// said is an error in the words of the command itself.
+type said struct {
+	text string
+	err  error
+}
+
+func (s *said) Error() string { return s.text }
+func (s *said) Unwrap() error { return s.err }
+
 func runCmd(limit time.Duration, stdin string, argv []string) ([]byte, error) {
 	ctx, stop := context.WithTimeout(context.Background(), limit)
 	defer stop()
@@ -102,9 +111,9 @@ func runCmd(limit time.Duration, stdin string, argv []string) ([]byte, error) {
 	}
 	if err != nil {
 		if m := strings.TrimSpace(errb.String()); m != "" {
-			err = errors.New(m)
+			err = &said{m, err}
 		} else if m := strings.TrimSpace(out.String()); m != "" {
-			err = errors.New(m)
+			err = &said{m, err}
 		}
 	}
 	return out.Bytes(), err

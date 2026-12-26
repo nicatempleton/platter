@@ -71,6 +71,18 @@ func loadConfig() (*Config, error) {
 	if c.Shares == nil {
 		c.Shares = map[string]*ShareCfg{}
 	}
+	for ds, s := range c.Shares {
+		if s == nil {
+			delete(c.Shares, ds)
+			err = errors.Join(err, errors.New("nothing is written down for "+ds))
+			continue
+		}
+		for who, v := range s.Access {
+			if v < 0 || v > accWrite {
+				s.Access[who] = 0 // Samba gets no access for it either
+			}
+		}
+	}
 	if err != nil {
 		return c, fmt.Errorf("%s: %w", cfgPath, err)
 	}

@@ -357,7 +357,7 @@ func (a *App) snapDetail(r Area, s *Share) {
 	if a.inner >= len(l) {
 		a.inner = len(l) - 1
 	}
-	a.rows(r.sub(0, y, r.w, r.h-y), len(l), a.inner, func(i int, w Area) {
+	a.list(r.sub(0, y, r.w, r.h-y), len(l), a.inner, func(i int, w Area) {
 		x := l[i]
 		w.text(1, 0, x.at.Format("Mon 02 Jan 15:04"), t.fg)
 		w.text(20, 0, pad(ago(x.at), 10), t.dim)
@@ -366,5 +366,5 @@ func (a *App) snapDetail(r Area, s *Share) {
 			w.text(40, 0, pad(x.name, max(0, w.w-48)), t.dim)
 		}
 		w.right(0, size(x.used)+" ", t.fg)
-	})
+	}, func(i int) { a.inner = i })
 }

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -21,6 +22,11 @@ const nameHelp = "Give it a short name: lowercase letters, digits and dashes"
 
 func (a *App) fullKey(k string) {
 	n, id := a.n, a.focus
+	acts := len(k) == 1 && !strings.Contains("jkhw", k) || k == "enter" && (id == pShares || a.inner >= 0)
+	if a.busy != "" && acts {
+		a.say("Still working on the last change")
+		return
+	}
 	if a.inner >= 0 {
 		a.snapKey(k)
 		return
@@ -38,10 +44,6 @@ func (a *App) fullKey(k string) {
 	count := [6]int{len(n.pools), 1, len(n.disks), len(n.shares), len(n.shares), len(n.alerts)}[id]
 	a.cur[id] = max(0, min(a.cur[id], count-1))
 	cur := a.cur[id]
-	if a.busy != "" && len(k) == 1 && !strings.Contains("jkhw", k) {
-		a.say("Still working on the last change")
-		return
-	}
 	switch id {
 	case pPool:
 		switch k {
@@ -212,14 +214,14 @@ func (a *App) restore(s *Share, x Snap, newer int, full string) {
 		},
 		submit: func(f *Form) string {
 			if f.get("How").sel == 0 {
-				nn := strings.ToLower(s.name + "-" + x.at.Format("Jan02-1504"))
-				if len(nn) > 40 {
-					nn = nn[len(nn)-40:]
+				n := a.n
+				for _, o := range n.shares {
+					if o.origin == full {
+						return "That one is already open as " + o.name
+					}
 				}
+				nn := n.openName(s.name, x.at)
 				path := s.pool + "/" + nn
-				if n.byPath(path) != nil || n.share(nn) != nil {
-					return "That one is already open as " + nn
-				}
 				plan := []Step{cmd("zfs", "clone", full, path)}
 				c := n.cfg.clone()
 				if s.cfg != nil {
@@ -1165,6 +1167,30 @@ func (n *NAS) lan() string {
 	return ""
 }
 
+// openName is what an old version of a share is called while it is open. It follows the
+// rules for names, however long or odd the name of the share itself is.
+func (n *NAS) openName(name string, at time.Time) string {
+	end := strings.ToLower(at.Format("-Jan02-1504"))
+	for i := 1; ; i++ {
+		if i > 1 {
+			end = strings.ToLower(at.Format("-Jan02-1504")) + "-" + strconv.Itoa(i)
+		}
+		base := strings.ToLower(name)
+		base = strings.TrimRight(base[:min(len(base), 31-len(end))], "-")
+		if !goodName.MatchString(base) {
+			base = "old"
+		}
+		nn := base + end
+		taken := n.share(nn) != nil
+		for _, p := range n.pools {
+			taken = taken || n.byPath(p.name+"/"+nn) != nil
+		}
+		if !taken {
+			return nn
+		}
+	}
+}
+
 func (a *App) newShare() {
 	n := a.n
 	if len(n.pools) == 0 {
@@ -1194,7 +1220,11 @@ func (a *App) newShare() {
 	a.push(&Form{title: "New share", button: "continue", fields: fs, submit: func(f *Form) string {
 		s := &ShareCfg{Name: f.get("Name").text}
 		s.defaults()
+		n := a.n // it may have changed since the form opened
 		pool := n.pool(pools[f.get("Pool").sel])
+		if pool == nil {
+			return pools[f.get("Pool").sel] + " is not here any more"
+		}
 		path := pool.name + "/" + s.Name
 		if e := a.shareName(s.Name); e != "" {
 			return e
@@ -1226,9 +1256,13 @@ func (a *App) newShare() {
 			if !s.SMB && !s.NFS {
 				return "Turn on SMB, NFS or both"
 			}
-			plan = []Step{cmd("zfs", "create", path), cmd("chown", owner+":"+owner, "/"+path), cmd("chmod", "0775", "/"+path)}
-			if m := n.poolMount(pool.name); m != "" && m != "/"+pool.name {
-				plan[1], plan[2] = cmd("chown", owner+":"+owner, m+"/"+s.Name), cmd("chmod", "0775", m+"/"+s.Name)
+			m := strings.TrimRight(n.poolMount(pool.name), "/")
+			if !strings.HasPrefix(m, "/") {
+				return "ZFS does not say where the folders of " + pool.name + " are, so nothing can be shared from it"
+			}
+			at := m + "/" + s.Name
+			plan = []Step{cmd("zfs", "create", path), cmd("chown", owner+":"+owner, at), cmd("chmod", "0775", at)}
+			if m != "/"+pool.name {
 				c.mounts = map[string]string{path: m + "/" + s.Name}
 				for k, v := range n.cfg.mounts {
 					c.mounts[k] = v

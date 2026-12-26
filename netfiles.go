@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
+	"os"
 	"path"
 	"strings"
 
@@ -502,6 +504,9 @@ func (c *ifConf) set(l *Link, v Net, main bool) {
 // option above into that.
 func (c *ifConf) resolv(dns string) {
 	old, ours := netFiles()[resolvConf]
+	if _, err := os.Lstat(resolvConf); errors.Is(err, fs.ErrNotExist) {
+		ours = true // and a link belongs to something else
+	}
 	if !ours || exists("/usr/sbin/resolvconf") || exists("/sbin/resolvconf") {
 		return
 	}
@@ -517,21 +522,27 @@ func (c *ifConf) resolv(dns string) {
 	c.dns = &s
 }
 
+// remarks hands back lines with a comment in them, and nothing for empty lines alone.
+func remarks(l []string) []string {
+	if strings.TrimSpace(strings.Join(l, "")) == "" {
+		return nil
+	}
+	return l
+}
+
 // forget takes a card out of the files and hands back what was said about it.
 func (c *ifConf) forget(name string) (o []*stanza) {
 	for f, l := range c.at {
 		var keep []*stanza
 		var above []string // comments of what goes stay with the next one
 		for _, s := range l {
-			if s.head == nil || len(s.head) < 2 {
-				keep = append(keep, s)
-				continue
-			}
-			if s.head[0] == "iface" && s.head[1] == name {
+			if len(s.head) > 1 && s.head[0] == "iface" && s.head[1] == name {
+				above = append(above, remarks(s.before)...)
+				s.before = nil
 				o = append(o, s)
 				continue
 			}
-			if s.head[0] == "auto" || strings.HasPrefix(s.head[0], "allow-") {
+			if len(s.head) > 1 && s.head[0] == "auto" || len(s.head) > 1 && strings.HasPrefix(s.head[0], "allow-") {
 				var h []string
 				for _, w := range s.head {
 					if w != name {
@@ -539,7 +550,7 @@ func (c *ifConf) forget(name string) (o []*stanza) {
 					}
 				}
 				if len(h) == 1 {
-					above = append(above, s.before...)
+					above = append(above, remarks(s.before)...)
 					continue
 				}
 				if len(h) != len(s.head) {
@@ -557,7 +568,7 @@ func (c *ifConf) forget(name string) (o []*stanza) {
 func (c *ifConf) move(from, to string, opts []string) {
 	var l []*stanza
 	for _, s := range c.forget(from) {
-		s.head[1], s.raw, s.before = to, "", nil
+		s.head[1], s.raw = to, ""
 		l = append(l, s)
 	}
 	main := false

@@ -83,7 +83,7 @@ func main() {
 	signal.Notify(gone, syscall.SIGHUP)
 	go func() { <-gone; p.Kill() }()
 	_, err := p.Run()
-	working.Wait()
+	working.end()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

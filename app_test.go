@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -624,5 +625,155 @@ func TestLeftOut(t *testing.T) {
 		if got := strings.Join(leftOut(info(c.up, c.agg, c.churn)), " "); got != c.want {
 			t.Errorf("%v: got %q", c, got)
 		}
+	}
+}
+
+func TestPoolDamage(t *testing.T) {
+	n := fake()
+	p := n.pools[0]
+	p.state, p.errors = "DEGRADED", 3
+	o := problems(n)
+	a := o["pool-state:"+p.name+":DEGRADED"]
+	if a == nil || o["pool-errors:"+p.name] == nil || strings.Contains(a.Detail, "files are fine") {
+		t.Fatalf("%+v", o)
+	}
+	p.state = "ONLINE"
+	if o = problems(n); o["pool-errors:"+p.name] == nil || o["pool-state:"+p.name+":ONLINE"] != nil {
+		t.Fatalf("%+v", o)
+	}
+}
+
+func TestTeamTrouble(t *testing.T) {
+	a, b := &Link{name: "ens18", carrier: true, on: true}, &Link{name: "ens19", carrier: true, on: true}
+	n := &NAS{links: []*Link{a, b, {name: "bond0", kind: "bond", on: true, lacp: true, ports: []string{"ens18", "ens19"}}}}
+	sev := func() string {
+		s := ""
+		for _, x := range n.teamTrouble() {
+			s += x.Sev
+		}
+		return s
+	}
+	if s := sev(); s != "" {
+		t.Error("all up:", s)
+	}
+	a.carrier = false
+	if s := sev(); s != "warn" {
+		t.Error("one down:", s)
+	}
+	b.carrier, n.links[2].deaf = false, true
+	if s := sev(); s != "bad" {
+		t.Error("all down:", s)
+	}
+}
+
+func TestSelfTests(t *testing.T) {
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	h := &Health{}
+	step := func(ok bool) string {
+		k := dueTest(h, now)
+		if k != "" {
+			h.tested(k, now, ok)
+		}
+		return k
+	}
+	for i, c := range []struct {
+		after time.Duration
+		ok    bool
+		want  string
+	}{
+		{0, false, "short"}, {10 * time.Minute, false, "long"},
+		{10 * time.Minute, true, ""}, // not over and over in one night
+		{24 * time.Hour, true, "long"}, {24 * time.Hour, true, ""}, {7 * 24 * time.Hour, true, "short"},
+	} {
+		now = now.Add(c.after)
+		if got := step(c.ok); got != c.want {
+			t.Fatalf("step %d: %q, not %q", i, got, c.want)
+		}
+	}
+	code := func(n string) error { _, err := read("sh", "-c", "echo words; exit "+n); return err }
+	if !started(nil) || !started(code("8")) || started(code("4")) || started(code("2")) || started(errors.New("no smartctl")) {
+		t.Fatal("exit codes")
+	}
+}
+
+func TestSmartGone(t *testing.T) {
+	h := &Health{Smart: true, Failing: true, Hot: true, Temp: 60, TestPct: .4, Pending: 2}
+	h.readSmart(nil)
+	if h.Smart || h.Hot || h.Temp != 0 || h.TestPct != -1 || !h.Failing || h.Pending != 2 {
+		t.Fatalf("%+v", h)
+	}
+}
+
+func TestOpenName(t *testing.T) {
+	at := time.Date(2026, 12, 5, 14, 30, 0, 0, time.UTC)
+	n := &NAS{pools: []*Pool{{name: "tank"}}}
+	long := "a23456789-123456789-123456789-1"
+	for in, want := range map[string]string{"media": "media-dec05-1430", long: "a23456789-123456789-dec05-1430", "2024 Pictures": "old-dec05-1430"} {
+		if got := n.openName(in, at); got != want || !goodName.MatchString(got) {
+			t.Errorf("%s: %s, not %s", in, got, want)
+		}
+	}
+	n.shares = []*Share{{name: "a23456789-123456789-dec05-1430", path: "tank/a23456789-123456789-dec05-1430"}}
+	if got := n.openName(long, at); got == n.shares[0].name || !goodName.MatchString(got) {
+		t.Error(got)
+	}
+}
+
+func TestSnapClicks(t *testing.T) {
+	a := newApp(fake())
+	a.w, a.h, a.focus, a.full = 160, 45, pSnaps, true
+	for i, s := range a.n.shares {
+		if len(a.n.snaps[s.path]) > 1 {
+			a.cur[pSnaps] = i
+		}
+	}
+	was := a.cur[pSnaps]
+	a.inner = 0
+	a.render()
+	other := (was + 1) % len(a.n.shares)
+	// The list of shares is drawn first, so its rows come first as well.
+	var rows []int
+	for i, h := range a.hits {
+		if h.h == 1 && h.w > 10 {
+			rows = append(rows, i)
+		}
+	}
+	a.hits[rows[other]].do()
+	if a.cur[pSnaps] != other || a.inner != -1 {
+		t.Fatal("share", a.cur[pSnaps], a.inner)
+	}
+	a.cur[pSnaps], a.inner = was, 0
+	a.hits[rows[len(a.n.shares)+1]].do()
+	if a.cur[pSnaps] != was || a.inner != 1 {
+		t.Fatal("snapshot", a.cur[pSnaps], a.inner)
+	}
+}
+
+func TestWorkEnds(t *testing.T) {
+	var w Work
+	began, done := make(chan bool), false
+	go w.do(func() { close(began); time.Sleep(50 * time.Millisecond); done = true })
+	<-began
+	w.end()
+	if !done {
+		t.Fatal("did not wait")
+	}
+	if w.do(func() { t.Fatal("started after the end") }); !w.ended {
+		t.Fatal()
+	}
+}
+
+func TestForgetKeepsComments(t *testing.T) {
+	l, _ := parseIfaces("# top\nauto lo\niface lo inet loopback\n\n# about ens16\nauto ens16\n# why it is fixed\niface ens16 inet dhcp\n# the end\n")
+	c := &ifConf{at: map[string][]*stanza{ifaceFile: l}}
+	c.forget("ens16")
+	if s := writeIfaces(c.at[ifaceFile]); !strings.Contains(s, "# about ens16\n# why it is fixed\n# the end") || strings.Contains(s, "auto ens16") {
+		t.Fatal(s)
+	}
+	l, _ = parseIfaces("auto lo\niface lo inet loopback\n\nauto ens16\niface ens16 inet dhcp\n\nauto ens17\niface ens17 inet dhcp\n")
+	c = &ifConf{at: map[string][]*stanza{ifaceFile: l}}
+	c.forget("ens16")
+	if s := writeIfaces(c.at[ifaceFile]); s != "auto lo\niface lo inet loopback\n\nauto ens17\niface ens17 inet dhcp\n" {
+		t.Fatal(s)
 	}
 }

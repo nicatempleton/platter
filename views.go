@@ -249,6 +249,10 @@ func (a *App) ioGraph(r Area) {
 
 // rows draws a scrolling list. sel is the highlighted row, or -1.
 func (a *App) rows(r Area, n, sel int, draw func(i int, row Area)) {
+	a.list(r, n, sel, draw, func(i int) { a.cur[a.focus], a.inner = i, -1 })
+}
+
+func (a *App) list(r Area, n, sel int, draw func(i int, row Area), pick func(i int)) {
 	off := 0
 	if sel >= r.h {
 		off = sel - r.h + 1
@@ -270,13 +274,7 @@ func (a *App) rows(r Area, n, sel int, draw func(i int, row Area)) {
 		}
 		draw(i, row)
 		if sel >= 0 {
-			a.hitIn(r, 0, y, r.w, func() {
-				if a.focus == pSnaps && a.inner >= 0 {
-					a.inner = i
-				} else {
-					a.cur[a.focus] = i
-				}
-			})
+			a.hitIn(r, 0, y, r.w, func() { pick(i) })
 		}
 	}
 }
