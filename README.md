@@ -115,7 +115,7 @@ cuts in the middle of a network change. A spare that takes over by itself, home 
 turning SSH passwords off without locking anyone out.
 
 **Not proven yet**
-- LACP with a real switch, only between two servers
+- LACP with a real switch, only with a virtual one (Open vSwitch) and between two servers
 - Running on real hardware. SMART reports from four physical disks were read correctly, but nobody has seen
   the bay light work
 - A whole TrueNAS pool. A stand-in with the same ZFS features, and a real TrueNAS folder with Windows style

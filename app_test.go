@@ -608,3 +608,21 @@ iface ens17 inet dhcp
 		}
 	}
 }
+
+func TestLeftOut(t *testing.T) {
+	info := func(up, agg, churn string) string {
+		return "Bonding Mode: IEEE 802.3ad Dynamic link aggregation\nMII Status: up\n\n802.3ad info\nActive Aggregator Info:\n\tAggregator ID: 1\n\tNumber of ports: 1\n" +
+			"\nSlave Interface: ens18\nMII Status: up\nAggregator ID: 1\nActor Churn State: none\nPartner Churn State: churned\n" +
+			"\nSlave Interface: ens19\nMII Status: " + up + "\nAggregator ID: " + agg + "\nActor Churn State: churned\nPartner Churn State: " + churn + "\n"
+	}
+	for _, c := range []struct{ up, agg, churn, want string }{
+		{"up", "2", "churned", "ens19"},
+		{"up", "2", "monitoring", ""}, // just plugged in
+		{"down", "2", "churned", ""},  // the cable alert is enough
+		{"up", "1", "none", ""},
+	} {
+		if got := strings.Join(leftOut(info(c.up, c.agg, c.churn)), " "); got != c.want {
+			t.Errorf("%v: got %q", c, got)
+		}
+	}
+}

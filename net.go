@@ -70,6 +70,7 @@ type Link struct {
 	addrs     []string
 	lacp      bool     // a team that needs the switch to play along
 	deaf      bool     // and the switch does not
+	idle      []string // ports of a team the switch leaves out, though their cable is fine
 	ports     []string // of a team
 }
 
@@ -135,8 +136,33 @@ func readLinks() (o []*Link) {
 			l.ports = strings.Fields(readStr(sys + "/bonding/slaves"))
 			l.lacp = strings.HasPrefix(readStr(sys+"/bonding/mode"), "802.3ad")
 			l.deaf = l.lacp && strings.Trim(readStr(sys+"/bonding/ad_partner_mac"), "0:") == ""
+			if l.lacp && !l.deaf {
+				l.idle = leftOut(readStr("/proc/net/bonding/" + l.name))
+			}
 		}
 		o = append(o, l)
+	}
+	return
+}
+
+// leftOut finds the ports the switch does not want in an LACP team. The kernel calls a port churned
+// when it had a minute to agree with the switch and did not, so a cable that was just plugged in is not one.
+func leftOut(info string) (o []string) {
+	port, active, mine, up := "", "", "", false
+	for _, line := range strings.Split(info, "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), ": ")
+		switch {
+		case k == "Slave Interface":
+			port, mine, up = v, "", false
+		case k == "MII Status":
+			up = v == "up"
+		case k == "Aggregator ID" && port == "":
+			active = v
+		case k == "Aggregator ID":
+			mine = v
+		case k == "Partner Churn State" && v == "churned" && up && mine != active:
+			o = append(o, port)
+		}
 	}
 	return
 }

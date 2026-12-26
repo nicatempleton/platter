@@ -57,6 +57,9 @@ func (l *Link) state(n *NAS) string {
 		if l.deaf {
 			add("no LACP from the switch")
 		}
+		if len(l.idle) > 0 {
+			add("the switch leaves out " + strings.Join(l.idle, " and "))
+		}
 	} else if !l.on {
 		o = []string{"not in use"}
 	} else if !l.carrier {
@@ -361,6 +364,10 @@ func (n *NAS) teamTrouble() map[string]*Alert {
 		if l.deaf && len(l.ports) > 1 && len(out) < len(l.ports) {
 			o["net-lacp:"+l.name] = &Alert{Sev: "warn", Text: l.name + " gets no LACP from the switch",
 				Detail: "Only one of its ports is used until LACP is set up for these ports on the switch."}
+		}
+		if len(l.idle) > 0 {
+			o["net-idle:"+l.name+":"+strings.Join(l.idle, ",")] = &Alert{Sev: "warn", Text: l.name + " runs without " + strings.Join(l.idle, " and "),
+				Detail: "The cable is fine, but the switch does not count it as part of the team. The other ports carry on. Check on the switch that LACP is on for all of these ports, in the same group."}
 		}
 	}
 	return o

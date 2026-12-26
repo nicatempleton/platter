@@ -15,7 +15,7 @@ const appName = "Platter"
 
 // version goes up with every check-in, and each one has a git tag. The last
 // number is for fixes, the middle one for features.
-const version = "0.5.0"
+const version = "0.5.1"
 
 const (
 	pPool = iota
