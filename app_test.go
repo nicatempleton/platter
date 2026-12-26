@@ -1,10 +1,13 @@
 package main
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -840,5 +843,27 @@ func TestStatusAPI(t *testing.T) {
 	}
 	if code, _ := ask("GET", "/api/status", "", ""); code != 401 {
 		t.Error("no keys means nobody gets in")
+	}
+}
+
+func TestOwnCert(t *testing.T) {
+	crt, priv := t.TempDir()+"/c", t.TempDir()+"/k"
+	for range 2 { // the second time it stays as it is
+		if err := ownCert(crt, priv, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := tls.LoadX509KeyPair(crt, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _ := os.Hostname()
+	c, _ := x509.ParseCertificate(p.Certificate[0])
+	if err := c.VerifyHostname(host); err != nil || time.Until(c.NotAfter) < 19*365*24*time.Hour {
+		t.Fatal(err, c.NotAfter)
+	}
+	os.Remove(priv)
+	if ownCert(crt, priv, time.Now()) == nil {
+		t.Fatal("half a pair is not fine")
 	}
 }

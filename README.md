@@ -107,11 +107,11 @@ Platter can tell [Homepage](https://gethomepage.dev) and other dashboards how it
 ```yaml
 - Platter:
     icon: mdi-nas
-    siteMonitor: http://YOUR-NAS:7528
+    siteMonitor: https://YOUR-NAS:7528
     widget:
       type: truenas
       version: 1
-      url: http://YOUR-NAS:7528
+      url: https://YOUR-NAS:7528
       key: platter_...
       enablePools: true
 ```
@@ -120,7 +120,11 @@ For anything else, `GET /api/status` with the header `Authorization: Bearer plat
 as JSON.
 
 A key can only look: load, uptime, the number of open alerts, and the state and size of each pool. You see it once, Platter
-keeps only a fingerprint, and removing it works at once. It is plain HTTP, so keep it inside your own network.
+keeps only a fingerprint, and removing it works at once.
+
+It only answers over HTTPS, with a certificate Platter makes itself. Homepage takes that as it is. It does not check who
+it talks to though, so this keeps the key from being read along the way and does not prove that the other end is Platter. For
+clients that do check, use `/etc/platter/api.crt`, or put your own certificate and key there as `api.crt` and `api.key`.
 
 ## Where it stands
 
@@ -139,7 +143,6 @@ cuts in the middle of a network change. A spare that takes over by itself, home 
 turning SSH passwords off without locking anyone out.
 
 **Not proven yet**
-- The dashboard card in a running Homepage. Its widget code read the answers correctly, but nobody has looked at the card
 - LACP with a real switch, only with a virtual one (Open vSwitch) and between two servers
 - Running on real hardware. SMART reports from four physical disks were read correctly, but nobody has seen
   the bay light work

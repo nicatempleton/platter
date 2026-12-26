@@ -1,17 +1,25 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,13 +29,15 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-// The status page for dashboards. `platter api` answers a few questions over HTTP and
+// The status page for dashboards. `platter api` answers a few questions over HTTPS and
 // changes nothing. It only runs while there is a key, and systemd takes away every
 // right it does not need.
 
 const (
 	apiPort = 7528 // PLAT on a phone
 	apiUnit = "platter-api.service"
+	apiCert = etcDir + "/api.crt"
+	apiPriv = etcDir + "/api.key"
 )
 
 type API struct {
@@ -281,7 +291,52 @@ func serveAPI() error {
 	}
 	s := &http.Server{Addr: ":" + strconv.Itoa(c.API.port()), Handler: &apiServer{settings: loadConfig, look: apiRead},
 		ReadTimeout: 10 * time.Second, WriteTimeout: 90 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10}
-	return s.ListenAndServe()
+	return s.ListenAndServeTLS(apiCert, apiPriv)
+}
+
+// ownCert makes the certificate the status page uses, unless there is one. It vouches for
+// itself, so it keeps others from reading along but proves nothing to who does not know it.
+func ownCert(crt, priv string, now time.Time) error {
+	if exists(crt) || exists(priv) {
+		if _, err := tls.LoadX509KeyPair(crt, priv); err != nil {
+			return fmt.Errorf("%s and %s do not work together. Remove both to get new ones: %w", crt, priv, err)
+		}
+		return nil
+	}
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	nr, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		return err
+	}
+	host, _ := os.Hostname()
+	c := &x509.Certificate{SerialNumber: nr, Subject: pkix.Name{CommonName: host, Organization: []string{appName}}, DNSNames: []string{host},
+		NotBefore: now.Add(-24 * time.Hour), NotAfter: now.AddDate(20, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	as, _ := net.InterfaceAddrs()
+	for _, a := range as {
+		if n, ok := a.(*net.IPNet); ok && n.IP.IsGlobalUnicast() {
+			c.IPAddresses = append(c.IPAddresses, n.IP)
+		}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, c, c, k.Public(), k)
+	if err != nil {
+		return err
+	}
+	kb, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		return err
+	}
+	if err := writeFile(priv, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kb}), 0600); err != nil {
+		return err
+	}
+	if err := writeFile(crt, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644); err != nil {
+		os.Remove(priv) // half a pair would be in the way the next time
+		return err
+	}
+	return nil
 }
 
 // ---- Setting it up ----
@@ -293,14 +348,15 @@ func apiSteps(c *Config) []Step {
 		return append(plan, cmd("systemctl", "disable", "--now", apiUnit))
 	}
 	port := c.API.port()
-	return append(plan, cmd("systemctl", "enable", apiUnit), cmd("systemctl", "restart", apiUnit),
+	return append(plan, do("make a certificate in "+apiCert+", unless there is one", func() error { return ownCert(apiCert, apiPriv, time.Now()) }),
+		cmd("systemctl", "enable", apiUnit), cmd("systemctl", "restart", apiUnit),
 		do(fmt.Sprintf("see if it answers on port %d", port), func() error { return apiAnswers(port) }))
 }
 
 func apiAnswers(port int) error {
-	quick := &http.Client{Timeout: time.Second}
+	quick := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} // it only asks this machine if it is there
 	for i := 0; i < 50; i++ {
-		if r, err := quick.Get(fmt.Sprintf("http://127.0.0.1:%d/", port)); err == nil {
+		if r, err := quick.Get(fmt.Sprintf("https://127.0.0.1:%d/", port)); err == nil {
 			b, _ := io.ReadAll(io.LimitReader(r.Body, 100))
 			r.Body.Close()
 			if string(b) == appName+"\n" {
@@ -357,7 +413,7 @@ func (a *App) apiKeyForm() *Form {
 			{label: "Port", kind: kText, text: strconv.Itoa(a.n.cfg.API.port()), show: func(*Form) bool { return off }},
 		},
 		note: func(*Form) string {
-			return "Whoever has the key can see load, uptime, the number of alerts and how full each pool is. Nothing can be changed with it. It crosses the network unencrypted, so keep this inside your own."
+			return "Whoever has the key can see load, uptime, the number of alerts and how full each pool is. Nothing can be changed with it. The connection is encrypted, with a certificate Platter makes itself."
 		},
 		submit: func(f *Form) string {
 			name := strings.TrimSpace(f.get("What is it for").text)
@@ -450,10 +506,10 @@ func (a *App) showKey(name, key string) *KeyView {
 	if host == "" {
 		host = a.n.host
 	}
-	url := fmt.Sprintf("http://%s:%d", host, a.n.cfg.API.port())
+	url := fmt.Sprintf("https://%s:%d", host, a.n.cfg.API.port())
 	l := append([]string{"== The key", key, ""}, wrap("Copy it now, Platter does not keep it. Hold shift to select it with the mouse.", 68)...)
 	l = append(l, "", "== For Homepage", "# Platter answers like TrueNAS, so its TrueNAS widget works.",
 		"widget:", "  type: truenas", "  version: 1", "  url: "+url, "  key: "+key, "  enablePools: true", "",
-		"== For anything else", url+"/api/status", "# with the header  Authorization: Bearer KEY")
+		"== For anything else", url+"/api/status", "# with the header  Authorization: Bearer KEY", "# The certificate is Platter's own: "+apiCert)
 	return &KeyView{Viewer{title: "The key for " + name, lines: l}, key}
 }

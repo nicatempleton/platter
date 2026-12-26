@@ -8,6 +8,7 @@ package main
 //	sudo -E go test -tags rig -run TestRig -v .
 
 import (
+	"crypto/tls"
 	"fmt"
 	"io"
 	"math/rand"
@@ -1993,11 +1994,12 @@ func TestRigKernel(t *testing.T) {
 
 func TestRigAPI(t *testing.T) {
 	r := setup(t)
+	r.sh("rm -f %s %s", apiCert, apiPriv)
 	defer r.sh("systemctl disable --now platter-api; zpool destroy -f apia 2>/dev/null; zpool destroy -f apib 2>/dev/null; true")
 	ask := func(key, path string) (int, string) {
-		q, _ := http.NewRequest("GET", "http://127.0.0.1:7528"+path, nil)
+		q, _ := http.NewRequest("GET", "https://127.0.0.1:7528"+path, nil)
 		q.Header.Set("Authorization", "Bearer "+key)
-		x, err := http.DefaultClient.Do(q)
+		x, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}).Do(q)
 		if err != nil {
 			return 0, err.Error()
 		}
@@ -2042,7 +2044,17 @@ func TestRigAPI(t *testing.T) {
 			os.WriteFile(os.Getenv("OUT")+"/"+strings.ReplaceAll(p, "/", "_"), []byte(b), 0644)
 		}
 	}
+	cert := readRaw(apiCert)
+	if st, err := os.Stat(apiPriv); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatal("others can read the private half")
+	}
+	if s := r.sh("curl -s -H 'X-API-Key: %s' http://127.0.0.1:7528/api/status; true", one); strings.Contains(s, "pools") {
+		t.Fatal("it answers without encryption")
+	}
 	two := add("other")
+	if readRaw(apiCert) != cert {
+		t.Fatal("a second key changed the certificate")
+	}
 	if c, _ := ask(one, "/api/status"); c != 200 {
 		t.Fatal(c)
 	}
@@ -2095,7 +2107,7 @@ func TestRigAPI(t *testing.T) {
 	if c, _ := ask(two, "/api/status"); c != 0 {
 		t.Fatal(c)
 	}
-	r.sh("curl -sf -H 'X-API-Key: %s' http://127.0.0.1:7600/api/status", two)
+	r.sh("curl -sf --cacert /etc/platter/api.crt -H 'X-API-Key: %s' https://$(hostname):7600/api/status", two)
 	// The last key takes the service along.
 	r.home("1")
 	r.a.apiMenu()
