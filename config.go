@@ -18,10 +18,11 @@ const cfgPath = etcDir + "/platter.json"
 type Config struct {
 	Theme   string               `json:"theme,omitempty"`
 	People  []Person             `json:"people"`
-	Shares  map[string]*ShareCfg `json:"shares"` // by dataset, such as tank/media
-	Pools   []string             `json:"pools"`  // pools this server is expected to have
+	Shares  map[string]*ShareCfg `json:"shares"`                 // by dataset, such as tank/media
+	Pools   []string             `json:"pools"`                  // pools this server is expected to have
 	Homes   string               `json:"home_folders,omitempty"` // the folder they are all in, such as tank/homes
 	Deliver Delivery             `json:"alerts"`
+	API     API                  `json:"status_for_dashboards,omitzero"`
 
 	mounts map[string]string // where ZFS has mounted things, not saved
 	disk   string            // the file as it was read, so nobody saves over a newer one

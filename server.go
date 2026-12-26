@@ -278,7 +278,7 @@ func kernelStep() Step {
 func updatePlan() []Step {
 	return []Step{
 		{argv: []string{"dpkg", "--force-confold", "--configure", "-a"}, limit: 3 * time.Hour}, // in case the last one was cut short
-		{argv: append([]string{"apt-get"}, upgradeArgs...), limit: 3 * time.Hour},             // building ZFS on a slow machine takes a while
+		{argv: append([]string{"apt-get"}, upgradeArgs...), limit: 3 * time.Hour},              // building ZFS on a slow machine takes a while
 		kernelStep(),
 		do("note what is left", func() error {
 			f, err := lookUpdates()

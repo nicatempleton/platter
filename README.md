@@ -47,6 +47,7 @@ file back. Platter does that over SSH, in one app, and stays out of the way.
 | **Snapshots** | Hourly, daily, weekly and monthly. Open an old version beside the live one, or roll back. Offered to Windows as "Previous Versions" |
 | **Disk health** | SMART, scheduled self tests, and 30 days of temperature, latency and bad sectors |
 | **Alerts** | Discord and ntfy, with retries when they can't be reached |
+| **Dashboards** | A read-only status page with its own keys, off until you make one. Homepage shows load, uptime, alerts and a bar for each pool |
 | **Network** | Address or DHCP for every connection, and teams of ports for failover or LACP. Works with netplan and with `/etc/network/interfaces` |
 | **The server itself** | System updates with a check that ZFS is ready for the new kernel, SSH keys and passwords, restart and shut down |
 | **Live view** | Throughput, network and how busy each disk is, once a second |
@@ -98,6 +99,29 @@ Then press `enter` and `n` to make your first pool. Nothing touches a disk until
 
 The mouse works too.
 
+## On your dashboard
+
+Platter can tell [Homepage](https://gethomepage.dev) and other dashboards how it is doing. Press `esc`, open
+**Dashboards** and make a key. Platter answers the way TrueNAS does, so Homepage's TrueNAS widget draws the card:
+
+```yaml
+- Platter:
+    icon: mdi-nas
+    siteMonitor: http://YOUR-NAS:7528
+    widget:
+      type: truenas
+      version: 1
+      url: http://YOUR-NAS:7528
+      key: platter_...
+      enablePools: true
+```
+
+For anything else, `GET /api/status` with the header `Authorization: Bearer platter_...` returns everything at once
+as JSON.
+
+A key can only look: load, uptime, the number of open alerts, and the state and size of each pool. You see it once, Platter
+keeps only a fingerprint, and removing it works at once. It is plain HTTP, so keep it inside your own network.
+
 ## Where it stands
 
 **Tested end to end** in virtual machines with virtual disks: creating, importing, growing and destroying
@@ -115,6 +139,7 @@ cuts in the middle of a network change. A spare that takes over by itself, home 
 turning SSH passwords off without locking anyone out.
 
 **Not proven yet**
+- The dashboard card in a running Homepage. Its widget code read the answers correctly, but nobody has looked at the card
 - LACP with a real switch, only with a virtual one (Open vSwitch) and between two servers
 - Running on real hardware. SMART reports from four physical disks were read correctly, but nobody has seen
   the bay light work
@@ -154,6 +179,8 @@ ZFS is the only record of pools, folders, sizes and snapshots.
 - `platter-updates.timer`: looks for system updates once a day, and installs nothing
 - `platter-boot.service`: imports pools on late disks (iSCSI, slow USB) before sharing them, and exports
   iSCSI ones at shutdown
+- `platter-api.service`: the status page for dashboards. It only runs while there is a key, can't write anywhere, and has
+  none of root's powers
 - `zfs-scrub-monthly@POOL.timer`: Debian's own, switched on for each pool
 
 Samba and NFS only run while a share uses them. Without Platter the shares carry on, but snapshots, disk

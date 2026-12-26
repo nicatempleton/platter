@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1988,4 +1989,119 @@ func TestRigKernel(t *testing.T) {
 		t.Fatal("still missing")
 	}
 	t.Log("built in", time.Since(at))
+}
+
+func TestRigAPI(t *testing.T) {
+	r := setup(t)
+	defer r.sh("systemctl disable --now platter-api; zpool destroy -f apia 2>/dev/null; zpool destroy -f apib 2>/dev/null; true")
+	ask := func(key, path string) (int, string) {
+		q, _ := http.NewRequest("GET", "http://127.0.0.1:7528"+path, nil)
+		q.Header.Set("Authorization", "Bearer "+key)
+		x, err := http.DefaultClient.Do(q)
+		if err != nil {
+			return 0, err.Error()
+		}
+		defer x.Body.Close()
+		b, _ := io.ReadAll(x.Body)
+		return x.StatusCode, string(b)
+	}
+	id := func(i int) string { return r.bySerial(fmt.Sprintf("RIG%04d", i)).id }
+	r.sh("zpool create -f apia mirror %s %s", id(1), id(2))
+	r.sh("dd if=/dev/urandom of=/apia/x bs=1M count=200 status=none; zpool sync")
+	add := func(name string) string {
+		r.home("1")
+		r.a.apiMenu()
+		for !strings.HasPrefix(r.a.over[0].(*Menu).items[r.a.over[0].(*Menu).cur].label, "Make a key") {
+			r.keys("down")
+		}
+		r.keys("enter", "'"+name, "enter")
+		t.Log("\n" + r.screen())
+		r.keys("enter")
+		v, ok := r.a.over[len(r.a.over)-1].(*KeyView)
+		if !ok {
+			t.Fatal(r.screen())
+		}
+		t.Log("\n" + r.screen())
+		r.keys("esc")
+		r.clean()
+		return v.secret
+	}
+	one := add("homepage")
+	for _, f := range []string{cfgPath, logPath} {
+		if strings.Contains(readRaw(f), one) {
+			t.Fatal("the key itself is in " + f)
+		}
+	}
+	for _, p := range []string{"status", "v2.0/system/info", "v2.0/alert/list", "v2.0/pool", "v2.0/pool/dataset"} {
+		c, b := ask(one, "/api/"+p)
+		t.Log(p, c, b)
+		if c != 200 {
+			t.Fatal("no answer")
+		}
+		if os.Getenv("OUT") != "" {
+			os.WriteFile(os.Getenv("OUT")+"/"+strings.ReplaceAll(p, "/", "_"), []byte(b), 0644)
+		}
+	}
+	two := add("other")
+	if c, _ := ask(one, "/api/status"); c != 200 {
+		t.Fatal(c)
+	}
+	// Its rights: root by name, but nothing root can do.
+	pid := strings.TrimSpace(r.sh("systemctl show -P MainPID platter-api"))
+	t.Log(r.sh("grep -E 'Cap(Eff|Bnd)|NoNewPrivs|Seccomp:' /proc/%s/status; systemd-analyze security platter-api --no-pager | tail -1", pid))
+	if s := r.sh("grep CapEff /proc/%s/status", pid); !strings.Contains(s, "0000000000000000") {
+		t.Fatal(s)
+	}
+	in := "nsenter -t " + pid + " -m setpriv --bounding-set=-all --inh-caps=-all "
+	r.fails("%s zpool destroy apia", in)
+	r.fails("%s touch /etc/platter/x", in)
+	r.fails("%s touch /apia/y", in)
+	r.fails("%s cat /etc/shadow", in)
+	// Pools come and go while it runs, and it may not hold on to them.
+	r.sh("zpool export apia && zpool import -d /dev/disk/by-id apia && zpool create -f apib %s && zpool destroy apib", id(3))
+	// A dead disk shows.
+	r.sh("zpool offline -f apia %s", id(2))
+	time.Sleep(6 * time.Second)
+	if _, b := ask(one, "/api/v2.0/pool"); !strings.Contains(b, `"healthy":false`) || !strings.Contains(b, "DEGRADED") {
+		t.Fatal(b)
+	}
+	r.home("1")
+	r.a.apiMenu()
+	t.Log("\n" + r.screen())
+	r.keys("enter") // the first key
+	t.Log("\n" + r.screen())
+	r.keys("enter")
+	r.clean()
+	if c, _ := ask(one, "/api/status"); c != 401 {
+		t.Fatal("removed key answers ", c)
+	}
+	if c, _ := ask(two, "/api/status"); c != 200 {
+		t.Fatal(c)
+	}
+	// Another port, first one that is taken.
+	r.a.push(r.a.apiPortForm())
+	r.keys("ctrl+u", "'22", "enter", "ctrl+u", "'7528x", "enter")
+	if r.form().err != badPort {
+		t.Fatal(r.form().err)
+	}
+	l, _ := net.Listen("tcp", ":7600")
+	r.keys("ctrl+u", "'7600", "enter")
+	if r.form().err == "" {
+		t.Fatal(r.screen())
+	}
+	l.Close()
+	r.keys("enter", "enter")
+	r.clean()
+	if c, _ := ask(two, "/api/status"); c != 0 {
+		t.Fatal(c)
+	}
+	r.sh("curl -sf -H 'X-API-Key: %s' http://127.0.0.1:7600/api/status", two)
+	// The last key takes the service along.
+	r.home("1")
+	r.a.apiMenu()
+	r.keys("enter", "enter")
+	r.clean()
+	r.fails("systemctl is-active platter-api")
+	r.fails("systemctl is-enabled platter-api")
+	r.sh("zpool destroy apia")
 }

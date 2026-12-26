@@ -1626,6 +1626,7 @@ func (a *App) menu() *Menu {
 		}},
 		{"People", "who can log in to shares", a.peopleMenu},
 		{"Alerts", "going to " + a.deliveryText(), func() { a.push(a.deliveryForm()) }},
+		{"Dashboards", a.apiText(), a.apiMenu},
 		{"This server", "name, network, updates, SSH, restart", func() { a.push(a.system()) }},
 		{"What Platter has run", "every change it made, newest last", a.showLog},
 		{"Quit to shell", "", a.leave},
@@ -1645,7 +1646,7 @@ func (a *App) help() *Viewer {
 1 to 6        show or hide a panel
 tab, arrows   move between panels
 enter         open the panel full screen
-esc           menu: theme, people, alerts, server, log
+esc           menu: theme, people, alerts, dashboards, server, log
 
 == Inside a panel
 1 to 6        jump straight to another one

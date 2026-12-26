@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -775,5 +776,69 @@ func TestForgetKeepsComments(t *testing.T) {
 	c.forget("ens16")
 	if s := writeIfaces(c.at[ifaceFile]); s != "auto lo\niface lo inet loopback\n\nauto ens17\niface ens17 inet dhcp\n" {
 		t.Fatal(s)
+	}
+}
+
+func TestStatusAPI(t *testing.T) {
+	n, key, looks := fake(), newKey(), 0
+	n.pools[0].errors = 0
+	n.cfg.Pools = append(n.cfg.Pools, "away")
+	n.cfg.API.Keys = []APIKey{{Name: "homepage", Hash: keyHash(key)}}
+	var blind error
+	s := &apiServer{settings: func() (*Config, error) { return n.cfg, nil }, look: func(*Config) *apiStatus {
+		looks++
+		return newStatus(n, blind)
+	}}
+	ask := func(method, path, header, val string) (int, string) {
+		r := httptest.NewRequest(method, path, nil)
+		if header != "" {
+			r.Header.Set(header, val)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code, w.Body.String()
+	}
+	for _, x := range []struct {
+		method, path, header, val string
+		code                      int
+		want                      string
+	}{
+		{"GET", "/", "", "", 200, "Platter"},
+		{"GET", "/api/status", "", "", 401, "key"},
+		{"GET", "/api/status", "Authorization", "Bearer ", 401, "key"},
+		{"GET", "/api/status", "Authorization", "Bearer " + key[:len(key)-1], 401, "key"},
+		{"GET", "/api/status", "Authorization", "Bearer " + keyHash(key), 401, "key"},
+		{"GET", "/api/status", "Authorization", "Basic " + key, 401, "key"},
+		{"GET", "/api/status?key=" + key, "", "", 401, "key"},
+		{"POST", "/api/status", "X-API-Key", key, 405, "only"},
+		{"DELETE", "/api/v2.0/pool", "X-API-Key", key, 405, "only"},
+		{"GET", "/api/v2.0/user", "X-API-Key", key, 404, "nothing"},
+		{"GET", "/api/status", "X-API-Key", key, 200, `"alerts":1,"pools":[{"name":"fast","state":"ONLINE","healthy":true,"used":2199023255552,"free":5497558138880,"total":7696581394432,"percent":28.6},{"name":"tank","state":"DEGRADED","healthy":false`},
+		{"GET", "/api/status", "Authorization", "bearer " + key, 200, `{"name":"away","state":"MISSING","healthy":false,"used":0`},
+		{"GET", "/api/v2.0/alert/list", "Authorization", "Bearer " + key, 200, `[{"dismissed":false,"level":"CRITICAL"}]`},
+		{"GET", "/api/v2.0/system/info", "Authorization", "Bearer " + key, 200, `"loadavg":[0,0,0],"uptime_seconds":0`},
+		{"GET", "/api/v2.0/pool", "Authorization", "Bearer " + key, 200, `{"healthy":true,"name":"fast","status":"ONLINE"}`},
+		{"GET", "/api/v2.0/pool/dataset", "Authorization", "Bearer " + key, 200, `"available":{"parsed":5497558138880},"id":"fast"`},
+	} {
+		if code, got := ask(x.method, x.path, x.header, x.val); code != x.code || !strings.Contains(got, x.want) {
+			t.Errorf("%s %s %s: %d %s", x.method, x.path, x.header, code, got)
+		}
+	}
+	if looks != 1 {
+		t.Errorf("looked %d times", looks)
+	}
+	s.until, blind = time.Time{}, errors.New("x")
+	if code, got := ask("GET", "/api/v2.0/pool", "X-API-Key", key); code != 503 {
+		t.Error(code, got)
+	}
+	if code, got := ask("GET", "/api/v2.0/alert/list", "X-API-Key", key); code != 200 {
+		t.Error(code, got)
+	}
+	n.cfg.API.Keys = nil
+	if code, _ := ask("GET", "/api/status", "X-API-Key", key); code != 401 {
+		t.Error("a removed key still works")
+	}
+	if code, _ := ask("GET", "/api/status", "", ""); code != 401 {
+		t.Error("no keys means nobody gets in")
 	}
 }

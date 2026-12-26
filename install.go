@@ -107,6 +107,42 @@ TimeoutStartSec=5min
 [Install]
 WantedBy=multi-user.target
 `,
+	// It reads what only root can, and nothing else: no capabilities, a read-only
+	// system, and of all devices only the one to ask ZFS.
+	apiUnit: `[Unit]
+Description=Platter: tell dashboards how things are
+After=network.target platter-boot.service
+
+[Service]
+ExecStart=/usr/local/bin/platter api
+Restart=on-failure
+RestartSec=10
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/shadow -/etc/gshadow -/etc/ssh -/var/lib/samba
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/zfs rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
+`,
 }
 
 const contrib = `# Added by Platter: ZFS is in Debian's contrib section.
@@ -227,6 +263,12 @@ func install() error {
 	}
 	if err := step("Handing Samba and NFS over to Platter, off until a share needs them", publish(c)...); err != nil {
 		return err
+	}
+	if len(c.API.Keys) > 0 {
+		c.disk = readRaw(cfgPath) // it was saved just now
+		if err := step("Starting the status page for dashboards", apiSteps(c)...); err != nil {
+			return err
+		}
 	}
 	if err := step("First look at the disks", cmd("systemctl", "start", "platter-check.service")); err != nil {
 		return err
